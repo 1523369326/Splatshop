@@ -19,7 +19,7 @@ void SplatEditor::makeDevFeaturesGUI() {
 	if(ImGui::TreeNodeEx("Camera Studio", ImGuiTreeNodeFlags_DefaultOpen)) {
 		ImGui::TextWrapped("Camera paths, pose editing, independent preview and video recording.");
 		if(ImGui::Button("Open Camera Studio")) {
-			cameraStudio->open(*this);
+			cameraStudio->open();
 			if(cameraStudio->isOpen()) settings.showDevFeatures = false;
 		}
 		ImGui::TreePop();

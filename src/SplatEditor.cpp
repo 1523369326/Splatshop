@@ -1,4 +1,5 @@
 #include "SplatEditor.h"
+#include "camera_studio/EditorCameraStudioHost.h"
 
 #ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
 #include "GaussianSelectorRuntime.h"
@@ -169,6 +170,8 @@ ImFont* getFont(string path, int size){
 void SplatEditor::setup(){
 
 	SplatEditor::instance = new SplatEditor();
+	SplatEditor::instance->cameraStudio = std::make_unique<CameraStudio>(
+		std::make_unique<EditorCameraStudioHost>(*SplatEditor::instance));
 	SplatEditor* editor = SplatEditor::instance;
 
 	editor->font_default      = getFont(13);
@@ -1772,7 +1775,7 @@ void SplatEditor::drawGUI() {
 		makeMeasurementOverlay();
 		makeDevGUI();
 		makeDevFeaturesGUI();
-		cameraStudio->drawGui(*this);
+		cameraStudio->drawGui();
 		makeEditingGUI();
 		makeColorCorrectionGui();
 		makeStats();

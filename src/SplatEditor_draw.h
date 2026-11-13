@@ -410,7 +410,7 @@ void drawsplats_3dgs_concurrent(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
-		if(!selectorTargetPrepared && editor->gaussianSelector &&
+		if(!target.target.cameraPreview && !selectorTargetPrepared && editor->gaussianSelector &&
 			editor->gaussianSelector->prepareStandardTarget(target.target, numPotentiallyVisibleSplats)) {
 			editor->gaussianSelector->captureOpaqueDepth(target.target, target.mainstream);
 			selectorTargetPrepared = true;
@@ -426,7 +426,8 @@ void drawsplats_3dgs_concurrent(
 			mat4 world = scene->world->transform;
 			GaussianData data = node->dmng.data;
 			#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
-			if(editor->gaussianSelector) editor->gaussianSelector->configureGaussianData(node, data);
+			if(!target.target.cameraPreview && editor->gaussianSelector)
+				editor->gaussianSelector->configureGaussianData(node, data);
 			#endif
 
 			ColorCorrection colorCorrection;
@@ -571,7 +572,7 @@ void drawsplats_3dgs_concurrent(
 			dump_tile(target, numTiles);
 		}
 		#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
-		if(target.target.selectorStageRows && editor->gaussianSelector) {
+		if(!target.target.cameraPreview && target.target.selectorStageRows && editor->gaussianSelector) {
 			if(target.numFragments > 0) editor->gaussianSelector->launchCoverage(target.target, target.cptr_tiles,
 				target.virt_tileIDs->cptr, target.virt_indices->cptr, target.virt_stagedata->cptr,
 				numTiles, target.numFragments, target.sidestream);

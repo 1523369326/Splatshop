@@ -7,6 +7,7 @@ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 option(SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR "Enable the GaussianSelector host/UI integration" ON)
 option(SPLATSHOP_BUILD_GAUSSIAN_SELECTOR_TESTS "Build the dependency-free GaussianSelector core tests" OFF)
 option(SPLATSHOP_FETCH_GAUSSIAN_SELECTOR_DEPS "Fetch pinned GaussianSelector dependencies" ON)
+option(SPLATSHOP_BUILD_CAMERA_STUDIO_TESTS "Build Camera Studio tests without a GPU or window" OFF)
 
 
 # add_subdirectory(./libs/openvr-master)
@@ -45,6 +46,7 @@ elseif (UNIX)
 endif (WIN32)
 
 add_executable(${TARGET_NAME} ${SplatEditor_SOURCES})
+include(cmake/camera_studio.cmake)
 
 if(MSVC)
 	target_compile_options(${TARGET_NAME} PRIVATE /utf-8)

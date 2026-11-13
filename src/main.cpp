@@ -415,7 +415,7 @@ int main(){
 	GLRenderer::loop(
 		[&]() {editor->update();},
 		[&]() {editor->render();},
-		[&]() {editor->cameraStudio->close();}
+		[&]() {editor->cameraStudio->shutdown();}
 	);
 
 	return 0;

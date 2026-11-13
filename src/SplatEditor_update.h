@@ -312,6 +312,7 @@ void SplatEditor::update(){
 
 	scene.updateTransformations();
 
+	cameraStudio->update(float(GLRenderer::timeSinceLastFrame));
 	inputHandling();
 
 	scene.updateTransformations();

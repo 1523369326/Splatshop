@@ -534,7 +534,7 @@ void SplatEditor::render(){
 	}
 
 	cuCtxSynchronize();
-	cameraStudio->render(*this);
+	cameraStudio->render();
 	CudaModularProgram::resolveTimings();
 	
 	// DRAW GUI

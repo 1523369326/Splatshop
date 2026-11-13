@@ -158,6 +158,16 @@ Camera Studio uses the single desktop viewport. Opening it switches off Four Vie
 
 The feature adds no plugin, native window, or encoding program. Reconfigure CMake after adding the source files, then build as usual. New code comments are in concise Chinese.
 
+Camera Studio is organized under `src/camera_studio/`. The `camera_studio_core` library owns path sampling, editing/history, JSON persistence and recording jobs without editor, window or CUDA dependencies. The UI talks to `CameraStudioHost`; `EditorCameraStudioHost` contains the existing editor/rendering integration and releases preview resources before the graphics context shuts down. See [Camera Studio architecture](docs/camera_studio/architecture.md) for the boundaries and remaining renderer constraints.
+
+To build and run the camera core and host-lifecycle regression tests:
+
+```powershell
+cmake -S . -B build -DSPLATSHOP_BUILD_CAMERA_STUDIO_TESTS=ON
+cmake --build build --config Release --target camera_studio_tests camera_studio_lifecycle_tests
+ctest --test-dir build -C Release -R camera_studio_ --output-on-failure
+```
+
 ## Getting Started
 
 ### Key and Mouse (as hardcoded in ```inputHandlingDesktop.h```)

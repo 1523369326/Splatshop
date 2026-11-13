@@ -8,6 +8,14 @@
 #include <glm/gtx/quaternion.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
+struct CameraOutputSettings {
+	int width = 1280;
+	int height = 720;
+	int fps = 30;
+	int jpegQuality = 90;
+	bool overwriteVideo = false;
+};
+
 // 项目内置 GLM 较旧，四元数的部分标量数学函数与新版 MSVC 不兼容。
 // 相机模块在这里直接完成归一化、轴角转换和球面插值，避免修改全局 GLM。
 inline float cameraQuaternionLength(const glm::quat& value) {
