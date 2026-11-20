@@ -20,7 +20,7 @@ string formatShortMemMsg(uint64_t memory){
 	return msg;
 }
 
-void make_layeritem_triangles(shared_ptr<SNTriangles> node, int i){
+void make_layeritem_geometry(shared_ptr<SceneNode> node, int i, uint32_t count, const char* unit){
 
 	auto editor = SplatEditor::instance;
 	auto& settings = editor->settings;
@@ -45,10 +45,15 @@ void make_layeritem_triangles(shared_ptr<SNTriangles> node, int i){
 		}
 
 		bool isHovered = ImGui::IsItemHovered();
+		if (isHovered) ImGui::SetTooltip("%u %s. Double-click to focus.", count, unit);
 		bool isDoubleClicked = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0);
 
 		if (isDoubleClicked) {
-			Runtime::controls->focus(node->aabb.min, node->aabb.max, 1.0f);
+			auto bounds = node->getBoundingBox();
+			if (!bounds.isDefault()) {
+				Runtime::controls->focus(bounds.min, bounds.max);
+				Runtime::controls->radius = std::max(Runtime::controls->radius, 0.1);
+			}
 		}
 
 		if (node->selected) {
@@ -59,23 +64,11 @@ void make_layeritem_triangles(shared_ptr<SNTriangles> node, int i){
 	{ // COLUMN MEMORY
 		ImGui::TableNextColumn();
 
-		
-
-		double millions = double(node->data.count) / 1'000'000.0;
-		uint64_t memory = node->getGpuMemoryUsage();
-		string msg = formatShortMemMsg(memory);
-
-		msg = format("{:4.1f} M \n{:>7} ", millions, msg);
-
-		// println("{}", msg);
+		string msg = format("{}\n{}", count, formatShortMemMsg(node->getGpuMemoryUsage()));
 
 		float cy = ImGui::GetCursorPosY();
 		ImGui::SetCursorPosY(cy + offsetToCenterY);
-		ImGui::Text(msg.c_str());
-		
-		// uint64_t memory = node->getGpuMemoryUsage();
-		// string msg = formatShortMemMsg(memory);
-		// ImGui::Text(msg.c_str());
+		ImGui::TextUnformatted(msg.c_str());
 	}
 
 	
@@ -256,7 +249,7 @@ void make_layeritem_splats(shared_ptr<SNSplats> node, int i){
 		}
 
 		ImGui::SetCursorPosY(cy + offsetToCenterY);
-		ImGui::Text(name.c_str());
+		ImGui::TextUnformatted(name.c_str());
 		// ImGui::SetCursorPosY(cy);
 	}
 
@@ -275,7 +268,7 @@ void make_layeritem_splats(shared_ptr<SNSplats> node, int i){
 
 		float cy = ImGui::GetCursorPosY();
 		ImGui::SetCursorPosY(cy + offsetToCenterY);
-		ImGui::Text(msg.c_str());
+		ImGui::TextUnformatted(msg.c_str());
 		// ImGui::SetCursorPosY(cy);
 
 	}
@@ -346,121 +339,6 @@ void make_layeritem_splats(shared_ptr<SNSplats> node, int i){
 	}
 }
 
-void make_layeritem_points(SNPoints* node, int i){
-
-	auto editor = SplatEditor::instance;
-	auto& settings = editor->settings;
-	auto& state = editor->state;
-	auto& scene = editor->scene;
-
-	shared_ptr<Points> points = node->points;
-	PointData& pd = node->manager.data;
-
-	string name = node->name;
-
-	ImGui::TableNextRow(ImGuiTableRowFlags_None, row_min_height);
-
-	{ // COLUMN SELECTABLE
-		ImGui::TableNextColumn();
-		
-		ImGuiSelectableFlags selectable_flags = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowItemOverlap;
-		string id = format("{}##{}", name, uint64_t(points.get()));
-		if (ImGui::Selectable(id.c_str(), node->selected, selectable_flags, ImVec2(0, row_min_height))) {
-			scene.deselectAllNodes();
-			node->selected = true;
-
-			editor->updateBoundingBox(pd);
-		}
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
-			ImGui::SetTooltip("- Ctrl+Click to select this layer's points.\n- Double Click to focus viewpoint on node.");
-		}
-
-		bool isHovered = ImGui::IsItemHovered();
-		bool isDoubleClicked = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0);
-
-
-		if (isHovered) {
-			state.hoveredObjectIndex = i;
-			editor->updateBoundingBox(pd);
-		}
-		if (isDoubleClicked) {
-			state.doubleClickedObjectIndex = i;
-			editor->prog_gaussians_editing->launch("kernel_focus_onto_aabb", {&editor->launchArgs, &pd.min, &pd.max}, 1);
-		}
-		
-		if (node->selected) {
-			ImGui::SetItemDefaultFocus();
-		}
-	}
-
-	{ // COLUMN MEMORY
-		ImGui::TableNextColumn();
-
-		uint64_t memory = node->getGpuMemoryUsage();
-		string msg = formatShortMemMsg(memory);
-		ImGui::Text(msg.c_str());
-	}
-
-	{ // COLUMN ACTIONS
-		ImGui::TableNextColumn();
-
-		// ImGui::Text("DEF");
-
-		ImTextureID my_tex_id = (void*)(intptr_t)Runtime::gltex_symbols;
-		ImVec2 size = ImVec2(16.0f, 16.0f);
-		ImVec4 bg_col = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-		ImVec4 tint_col = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-
-		float iconSize = 16.0f;
-
-		ImVec2 uv_eye_open_0   = ImVec2(2.0f * iconSize / Runtime::gltex_symbols_width, 0.0f * iconSize);
-		ImVec2 uv_eye_open_1   = ImVec2(3.0f * iconSize / Runtime::gltex_symbols_width, 1.0f * iconSize / Runtime::gltex_symbols_height);
-		ImVec2 uv_eye_closed_0 = ImVec2(3.0f * iconSize / Runtime::gltex_symbols_width, 0.0f * iconSize);
-		ImVec2 uv_eye_closed_1 = ImVec2(4.0f * iconSize / Runtime::gltex_symbols_width, 1.0f * iconSize / Runtime::gltex_symbols_height);
-
-		ImVec2 uv_lock_open_0   = ImVec2(0.0f * iconSize / Runtime::gltex_symbols_width, 0.0f * iconSize);
-		ImVec2 uv_lock_open_1   = ImVec2(1.0f * iconSize / Runtime::gltex_symbols_width, 1.0f * iconSize / Runtime::gltex_symbols_height);
-		ImVec2 uv_lock_closed_0 = ImVec2(1.0f * iconSize / Runtime::gltex_symbols_width, 0.0f * iconSize);
-		ImVec2 uv_lock_closed_1 = ImVec2(2.0f * iconSize / Runtime::gltex_symbols_width, 1.0f * iconSize / Runtime::gltex_symbols_height);
-
-		ImVec2 uv_eye_0 = uv_eye_open_0;
-		ImVec2 uv_eye_1 = uv_eye_open_1;
-		if(!pd.visible){
-			uv_eye_0 = uv_eye_closed_0;
-			uv_eye_1 = uv_eye_closed_1;
-		}
-
-		ImVec2 uv_lock_0 = uv_lock_open_0;
-		ImVec2 uv_lock_1 = uv_lock_open_1;
-		if(pd.locked){
-			uv_lock_0 = uv_lock_closed_0;
-			uv_lock_1 = uv_lock_closed_1;
-		}
-
-		string label_eye = format("toggle_visibility##{}", i);
-		string label_lock = format("toggle_lock##{}", i);
-
-		// SHOW / HIDE
-		if(ImGui::ImageButton(label_eye.c_str(), my_tex_id, size, uv_eye_0, uv_eye_1, bg_col, tint_col)){
-			// pd.visible = !pd.visible;
-			node->visible = !node->visible;
-		}
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
-			ImGui::SetTooltip("Show/Hide this layer.");
-		}
-
-		// LOCK / UNLOCK
-		ImGui::SameLine();
-		if(ImGui::ImageButton(label_lock.c_str(), my_tex_id, size, uv_lock_0, uv_lock_1, bg_col, tint_col)){
-			pd.locked = !pd.locked;
-		}
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
-			ImGui::SetTooltip("Lock to prevent interacting with this layer.");
-		}
-
-	}
-}
-
 void makeTable(){
 
 	auto editor = SplatEditor::instance;
@@ -491,7 +369,7 @@ void makeTable(){
 		int i = 0; 
 		vector<shared_ptr<SceneNode>> layers = editor->getLayers();
 		for(shared_ptr<SceneNode> node : layers){
-			if(node->hidden) return;
+			if(node->hidden) continue;
 
 			onTypeMatch<SNSplats>(node, [&](shared_ptr<SNSplats> node) {
 				make_layeritem_splats(node, i);
@@ -499,27 +377,22 @@ void makeTable(){
 			});
 
 			onTypeMatch<SNTriangles>(node, [&](shared_ptr<SNTriangles> node) {
-				make_layeritem_triangles(node, i);
-				i++;
+				make_layeritem_geometry(node, i++, node->data.count, "triangles");
 			});
 
-			//if(dynamic_cast<SNSplats*>(node) != nullptr){
-			//	make_layeritem_splats((SNSplats*)node, i);
-			//	i++;
-			//}
-			//else if(dynamic_cast<SNPoints*>(node) != nullptr){
-			//	make_layeritem_points((SNPoints*)node, i);
-			//	i++;
-			//}else if(dynamic_cast<SNTriangles*>(node) != nullptr){
-			//	make_layeritem_triangles((SNTriangles*)node, i);
-			//	i++;
-			//}
+			onTypeMatch<SNPoints>(node, [&](shared_ptr<SNPoints> node) {
+				make_layeritem_geometry(node, i++, node->manager.data.count, "points");
+			});
 		}
 
 		ImGui::EndTable();
 	}
 
 	
+
+	if (auto points = dynamic_pointer_cast<SNPoints>(editor->getSelectedNode())) {
+		ImGui::SliderInt("Point diameter", &points->manager.data.pixelSize, 1, 16, "%d px", ImGuiSliderFlags_AlwaysClamp);
+	}
 
 	if(ImGui::Button("Add Splat Layer")){
 		scene.deselectAllNodes();

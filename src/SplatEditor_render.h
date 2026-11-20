@@ -308,14 +308,11 @@ void SplatEditor::render(){
 			}else{
 				// Independent: projection, sorting and rasterization are submitted
 				// separately for every camera.
-				auto baseTriangleQueue = triangleQueue;
 				for(auto& target : targets){
-					triangleQueue = baseTriangleQueue;
 					vector<RenderTarget> singleTarget = {target};
 					draw(&scene, singleTarget);
 					target = singleTarget[0];
 				}
-				triangleQueue = baseTriangleQueue;
 			}
 
 			settings.splatRenderer = savedRenderer;

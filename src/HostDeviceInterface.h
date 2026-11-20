@@ -326,15 +326,10 @@ constexpr int MATERIAL_MODE_TEXTURED       = 4;
 struct TriangleMaterial{
 	vec4 color = vec4{1.0f, 0.0f, 0.0f, 1.0f};
 	int mode = MATERIAL_MODE_COLOR;
+	bool doubleSided = false;
 	Texture texture;
 	vec2 uv_offset = {0.0f, 0.0f};
 	vec2 uv_scale = {1.0f, 1.0f};
-};
-
-struct TriangleModelQueue{
-	uint32_t count;
-	TriangleData* geometries;
-	TriangleMaterial* materials;
 };
 
 struct Line{
@@ -358,6 +353,7 @@ struct RemainingOpacity{
 struct PointData{
 	uint32_t count = 0;
 	uint32_t numUploaded = 0;
+	int pixelSize = 2;
 	bool visible = true;
 	bool locked = false;
 

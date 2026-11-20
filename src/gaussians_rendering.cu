@@ -1814,7 +1814,7 @@ void kernel_render_gaussians_perspectivecorrect(
 	if (inside) {
 		// blend core
 		vec3 rgb_pixel = vec3(0.0f);
-		float depth_pixel = min_valid_core_depth;
+		float depth_pixel = fminf(oldDepth, min_valid_core_depth);
 		float transmittance_core = 1.0f;
 		bool done = false;
 		#pragma unroll

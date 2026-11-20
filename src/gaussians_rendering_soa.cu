@@ -824,7 +824,7 @@ void kernel_render_gaussians(
 			float sB = dot(rasterdata.dir2, pFrag); 
 			float w = (sT * sT + sB * sB);
 
-			if(rasterdata.depth > depth) break;
+			if(rasterdata.depth >= depth) break;
 			if(pixel_x >= width || pixel_y >= height) break;
 			
 			// Splat boundary at w = 1.0. The remaining part of the gaussian is discarded.
@@ -857,7 +857,7 @@ void kernel_render_gaussians(
 				{
 					depth = rasterdata.depth;
 					uint64_t udepth = __float_as_uint(depth);
-					uint64_t pixel = (udepth << 32) | 0x00000000;
+					uint64_t pixel = (udepth << 32) | uint32_t(target.framebuffer[pixelID]);
 					
 					target.framebuffer[pixelID] = pixel;
 					

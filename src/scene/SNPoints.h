@@ -18,22 +18,20 @@ struct SNPoints : public SceneNode{
 		: SceneNode(name)
 	{
 		this->points = points;
-		this->manager.data.transform = points->world;
+		transform = points->world;
+		manager.data.transform = transform;
+		aabb = {points->min, points->max};
 	}
 
 	SNPoints(string name)
-		: SceneNode(name)
-	{
-		this->points = make_shared<Points>();
-		this->manager.data.transform = points->world;
-	}
+		: SNPoints(name, make_shared<Points>()) {}
 
 	uint64_t getGpuMemoryUsage(){
 		return manager.getGpuMemoryUsage();
 	}
 
-	Box3 getBoundingBox(){
-		return {manager.data.min, manager.data.max};
+	Box3 getBoundingBox() override {
+		return worldBounds(aabb);
 	}
 
 };

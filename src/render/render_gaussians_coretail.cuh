@@ -92,7 +92,7 @@ void kernel_render_gaussians_coretail(
 		if(inside){
 			for(int i = 0; i < splatsInSharedMemory; i++){
 				auto rasterdata = sh_rasterdata[i];
-				if(rasterdata.depth > occlusionDepth) break;
+				if(rasterdata.depth >= occlusionDepth) break;
 
 				vec2 pFrag = {float(pixel_x) - rasterdata.imgpos.x, float(pixel_y) - rasterdata.imgpos.y};
 				float sT = dot(rasterdata.dir1, pFrag);

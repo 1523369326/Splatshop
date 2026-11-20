@@ -8,8 +8,6 @@ struct ConcurrentTarget{
 
 	CUevent cu_tilesComputed;
 
-	shared_ptr<CudaVirtualMemory> virt_fb_depth;
-	shared_ptr<CudaVirtualMemory> virt_fb_color;
 	shared_ptr<CudaVirtualMemory> virt_measurementDepth;
 
 	CUdeviceptr cptr_numVisibleSplats;
@@ -1578,24 +1576,23 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget>& targets){
 	cuCtxSynchronize();
 
 	// Stuff that only needs to be done once for all targets
-	vector<SNPoints*> nodes;
-	scene->process<SNPoints>([&](SNPoints* node){
-		if(!node->visible) return;
-		nodes.push_back(node);
+	vector<PointData> pointLayers;
+	scene->forEach<SNPoints>([&](SNPoints* node) {
+		if (!node->visible || node->manager.data.count == 0) return;
+		PointData data = node->manager.data;
+		data.transform = node->transform_global;
+		pointLayers.push_back(data);
 	});
 
+	// Keep queued editor overlays separate from scene submissions. Independent
+	// viewports and Camera Studio can call draw() several times in one frame.
+	auto meshes = triangleQueue;
 	scene->forEach<SNTriangles>([&](SNTriangles* node) {
-		if (!node->visible) return;
-
-		node->data.transform = node->transform_global;
-
-		Runtime::numRenderedTriangles += node->data.count;
-
-		TriangleQueueItem item;
-		item.geometry = node->data;
-		item.material = node->material;
-
-		triangleQueue.push_back(item);
+		if (!node->visible || node->data.count == 0) return;
+		TriangleData data = node->data;
+		data.transform = node->transform_global;
+		meshes.push_back({data, node->material});
+		Runtime::numRenderedTriangles += data.count;
 	});
 
 	// Cache concurrency stuff that needs to be dedicated to each target.
@@ -1618,8 +1615,6 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget>& targets){
 		concurrent.mainstream = mainstream;
 		concurrent.sidestream = sidestream;
 		concurrent.cu_tilesComputed = cu_tilesComputed;
-		concurrent.virt_fb_depth = CURuntime::allocVirtual("fb_depth");
-		concurrent.virt_fb_color = CURuntime::allocVirtual("fb_color");
 		concurrent.virt_measurementDepth = CURuntime::allocVirtual("measurement_depth");
 
 		concurrent.cptr_numVisibleSplats           = CURuntime::alloc("numVisibleSplats", 8);
@@ -1671,69 +1666,20 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget>& targets){
 		prog_gaussians_rendering->launch("kernel_clearFramebuffer", {&launchArgs, &target}, target.width * target.height, mainstream);
 		cuMemsetD32Async((CUdeviceptr)target.measurementDepth, 0x7f800000, target.width * target.height, mainstream);
 
-		if(nodes.size() > 0)
-		{ // RENDER POINTS - HQ
-
-			shared_ptr<CudaVirtualMemory> virt_fb_depth = concurrent.virt_fb_depth;
-			shared_ptr<CudaVirtualMemory> virt_fb_color = concurrent.virt_fb_color;
-
-			virt_fb_depth->commit(target.width * target.height * 4);
-			virt_fb_color->commit(target.width * target.height * 16);
-
-			uint32_t INF = 0x7f800000;
-			cuMemsetD32Async(virt_fb_depth->cptr, INF, target.width * target.height, mainstream);
-			cuMemsetD32Async(virt_fb_color->cptr, 0, 4 * target.width * target.height, mainstream);
-
-			float pointSize = 0.5f;
-
-			// depthmap
-			for(SNPoints* node : nodes){
-				prog_points->launch("kernel_hqs_depth", {&launchArgs, &node->manager.data, &target, &virt_fb_depth->cptr, &virt_fb_color->cptr, &pointSize}, node->manager.data.count, mainstream);
-			}
-
-			// colors
-			for(SNPoints* node : nodes){
-				prog_points->launch("kernel_hqs_color", {&launchArgs, &node->manager.data, &target, &virt_fb_depth->cptr, &virt_fb_color->cptr, &pointSize}, node->manager.data.count, mainstream);
-			}
-
-			// normalize and transfer to target.framebuffer
-			uint32_t numPixels = target.width * target.height;
-			prog_points->launch("kernel_hqs_normalize", {&launchArgs, &target, &virt_fb_depth->cptr, &virt_fb_color->cptr}, numPixels, mainstream);
+		for (auto& points : pointLayers) {
+			prog_points->launch("kernel_drawPoints", {&points, &target}, points.count, mainstream);
 		}
 
-		{ // RENDER TRIANGLES
-			
-			if (triangleQueue.size() > 0)
-			{
-				static CUdeviceptr cptr_queue_geometry = 0;
-				static CUdeviceptr cptr_queue_material = 0;
-
-				if (cptr_queue_geometry == 0) {
-					cptr_queue_geometry = CURuntime::alloc("queue_geometry", 100'000 * sizeof(TriangleData));
-					cptr_queue_material = CURuntime::alloc("queue_material", 100'000 * sizeof(TriangleMaterial));
-				}
-
-				vector<TriangleData> queue_data;
-				vector<TriangleMaterial> queue_material;
-				for (auto item : triangleQueue) {
-					queue_data.push_back(item.geometry);
-					queue_material.push_back(item.material);
-				}
-
-				cuMemcpyHtoDAsync(cptr_queue_geometry, queue_data.data(), queue_data.size() * sizeof(TriangleData), mainstream);
-				cuMemcpyHtoDAsync(cptr_queue_material, queue_material.data(), queue_material.size() * sizeof(TriangleMaterial), mainstream);
-
-				TriangleModelQueue queue;
-				queue.count = queue_data.size();
-				queue.geometries = (TriangleData*)cptr_queue_geometry;
-				queue.materials = (TriangleMaterial*)cptr_queue_material;
-
-				OptionalLaunchSettings settings = { 0 };
-				settings.blocksize = 64;
-				settings.stream = mainstream;
-				prog_triangles->launchCooperative("kernel_drawTriangleQueue", { &launchArgs, &queue, &target }, settings);
-			}
-		}
+		auto drawMesh = [&](TriangleData& geometry, TriangleMaterial& material) {
+			if (geometry.count == 0) return;
+			// Split large projected faces among several blocks on small meshes.
+			// Dense meshes already provide enough triangles to occupy the GPU.
+			uint32_t blocksPerTriangle = std::clamp(1024u / geometry.count, 1u, 64u);
+			prog_triangles->launch("kernel_drawTriangles",
+				{&geometry, &material, &target, &blocksPerTriangle},
+				{.gridsize = geometry.count * blocksPerTriangle, .blocksize = 64, .stream = mainstream});
+		};
+		for (auto& mesh : meshes) drawMesh(mesh.geometry, mesh.material);
 
 		if(ovr->isActive())
 		{
@@ -1752,7 +1698,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget>& targets){
 				imn_assets->mesh->material.texture.width = imn_assets->page->width;
 				imn_assets->mesh->material.texture.height = imn_assets->page->height;
 				imn_assets->mesh->material.mode = MATERIAL_MODE_TEXTURED;
-				prog_triangles->launchCooperative("kernel_drawTriangles", {&launchArgs, &imn_assets->mesh->data, &imn_assets->mesh->material, &target}, {.stream = mainstream});
+				drawMesh(imn_assets->mesh->data, imn_assets->mesh->material);
 
 				Runtime::numRenderedTriangles += imn_assets->mesh->data.count;
 			}
@@ -1765,7 +1711,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget>& targets){
 				imn_brushes->mesh->material.texture.width = imn_brushes->page->width;
 				imn_brushes->mesh->material.texture.height = imn_brushes->page->height;
 				imn_brushes->mesh->material.mode = MATERIAL_MODE_TEXTURED;
-				prog_triangles->launchCooperative("kernel_drawTriangles", {&launchArgs, &imn_brushes->mesh->data, &imn_brushes->mesh->material, &target}, {.stream = mainstream});
+				drawMesh(imn_brushes->mesh->data, imn_brushes->mesh->material);
 
 				Runtime::numRenderedTriangles += imn_brushes->mesh->data.count;
 			}
@@ -1780,7 +1726,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget>& targets){
 				node->mesh->material.texture.width = node->page->width;
 				node->mesh->material.texture.height = node->page->height;
 				node->mesh->material.mode = MATERIAL_MODE_TEXTURED;
-				prog_triangles->launchCooperative("kernel_drawTriangles", {&launchArgs, &node->mesh->data, &node->mesh->material, &target}, {.stream = mainstream});
+				drawMesh(node->mesh->data, node->mesh->material);
 
 				Runtime::numRenderedTriangles += node->mesh->data.count;
 			}
@@ -1795,7 +1741,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget>& targets){
 				node->mesh->material.texture.width = node->page->width;
 				node->mesh->material.texture.height = node->page->height;
 				node->mesh->material.mode = MATERIAL_MODE_TEXTURED;
-				prog_triangles->launchCooperative("kernel_drawTriangles", {&launchArgs, &node->mesh->data, &node->mesh->material, &target}, {.stream = mainstream});
+				drawMesh(node->mesh->data, node->mesh->material);
 
 				Runtime::numRenderedTriangles += node->mesh->data.count;
 			}

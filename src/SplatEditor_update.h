@@ -164,7 +164,7 @@ void SplatEditor::update(){
 		if(numToUpload > 0){
 			CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)pd.position   + 12llu * numUploaded, points->position->ptr + 12llu * numUploaded , 12llu * numToUpload, mainstream));
 			CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)pd.color      +  4llu * numUploaded, points->color->ptr    +  4llu * numUploaded ,  4llu * numToUpload, mainstream));
-			CURuntime::check(cuMemsetD32Async((CUdeviceptr)pd.flags + numUploaded, 0, numToUpload, mainstream));
+			CURuntime::check(cuMemsetD32Async((CUdeviceptr)pd.flags + sizeof(*pd.flags) * numUploaded, 0, numToUpload, mainstream));
 
 			pd.count += numToUpload;
 			pd.numUploaded += numToUpload;

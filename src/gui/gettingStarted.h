@@ -13,16 +13,15 @@ void SplatEditor::makeGettingStarted(){
 		if(ImGui::Begin("Getting Started")){
 
 			
-			ImGui::Text("What to do");
-			ImGui::Text("- Drag&Drop ply files to load. (Windows)");
-			ImGui::Text("- Adapt main.cpp initScene() to load files (Linux)");
+			ImGui::Text("Loading a scene");
+			ImGui::Text("- Drop Gaussian PLY, point cloud PLY, and OBJ or glTF/GLB meshes together.");
+			ImGui::Text("- You can also pass one or more file paths to SplatEditor at startup.");
+			ImGui::Text("- Double-click a layer to frame it. Use its eye to toggle visibility.");
 
 			// ImGui::Text("");
 
 			ImGui::Text("Limitations");
 			ImGui::Text("- Academic Prototype -> expect Bugs");
-			ImGui::Text("- No Spherical Harmonics.");
-			ImGui::Text("- No Drag&Drop in Linux, yet.");
 
 			ImGui::Text("");
 

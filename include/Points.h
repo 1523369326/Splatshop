@@ -28,13 +28,13 @@ struct Points {
 
 	string name;
 
-	int64_t numPoints;
-	int bytesPerPoint;
-	int headerSize;
+	int64_t numPoints = 0;
+	int bytesPerPoint = 0;
+	int headerSize = 0;
 
-	int numPointsLoaded;
+	int numPointsLoaded = 0;
 
-	glm::mat4 world;
+	glm::mat4 world{1.0f};
 
 	vec3 min = {Infinity, Infinity, Infinity};
 	vec3 max = {-Infinity, -Infinity, -Infinity};

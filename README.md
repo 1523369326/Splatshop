@@ -128,6 +128,10 @@ export LD_LIBRARY_PATH=~/gcc-14.1.0/x86_64-linux-gnu/libstdc++-v3/src/.libs:$LD_
 
 </details>
 
+### Mixed Gaussian, mesh and point cloud rendering
+
+Drop 3DGS PLY, point cloud PLY and mesh files (OBJ, glTF or GLB) into the same window, or pass their paths as arguments to `SplatEditor`. Layers share world coordinates and camera depth. The runnable example combines a Gaussian sphere, a triangle mesh and a colored point cloud. [Windows build and mixed-scene example](doc/运行.md)
+
 ### GaussianSelector (Windows)
 
 GaussianSelector is integrated into the main editor and enabled by default.

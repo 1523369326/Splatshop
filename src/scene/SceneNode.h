@@ -93,6 +93,22 @@ struct SceneNode{
 		return box;
 	}
 
+	Box3 worldBounds(Box3 local) const {
+		Box3 world;
+		if (local.isDefault()) return world;
+		for (int corner = 0; corner < 8; ++corner) {
+			const vec3 position{
+				(corner & 1) ? local.max.x : local.min.x,
+				(corner & 2) ? local.max.y : local.min.y,
+				(corner & 4) ? local.max.z : local.min.z
+			};
+			const vec3 transformed = vec3(transform_global * vec4(position, 1.0f));
+			world.min = glm::min(world.min, transformed);
+			world.max = glm::max(world.max, transformed);
+		}
+		return world;
+	}
+
 	SceneNode* find(string name){
 
 		SceneNode* found = nullptr;
