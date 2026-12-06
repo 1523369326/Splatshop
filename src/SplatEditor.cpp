@@ -1,4 +1,9 @@
 #include "SplatEditor.h"
+#include "camera_studio/EditorCameraStudioHost.h"
+
+#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+#include "GaussianSelectorRuntime.h"
+#endif
 
 #include <algorithm>
 #include <execution>
@@ -165,6 +170,8 @@ ImFont* getFont(string path, int size){
 void SplatEditor::setup(){
 
 	SplatEditor::instance = new SplatEditor();
+	SplatEditor::instance->cameraStudio = std::make_unique<CameraStudio>(
+		std::make_unique<EditorCameraStudioHost>(*SplatEditor::instance));
 	SplatEditor* editor = SplatEditor::instance;
 
 	editor->font_default      = getFont(13);
@@ -510,10 +517,12 @@ void SplatEditor::insertNodeToNode(shared_ptr<SceneNode> node, shared_ptr<SceneN
 		uint32_t count = gd_source.count;
 		gd_target.count += gd_source.count;
 		prog_gaussians_editing->launch(
-			"kernel_apply_transformation", 
-			{&launchArgs, &gd_target, &transform, &first, &count, &_onlySelected }, 
+			"kernel_apply_transformation",
+			{&launchArgs, &gd_target, &transform, &first, &count, &_onlySelected },
 			count
 		);
+		target->indexEpoch++;
+		target->contentRevision++;
 		
 		
 		// sortSplatsDevice(target);
@@ -563,6 +572,8 @@ void SplatEditor::merge_undoable(shared_ptr<SceneNode> snsource, shared_ptr<Scen
 			uint32_t count = originalSourceCount;
 			gd_source.count = originalSourceCount;
 			gd_target.count = originalTargetCount;
+			source->indexEpoch++; source->contentRevision++;
+			target->indexEpoch++; target->contentRevision++;
 			
 			editor->prog_gaussians_editing->launch(
 				"kernel_apply_transformation", 
@@ -602,6 +613,8 @@ void SplatEditor::merge_undoable(shared_ptr<SceneNode> snsource, shared_ptr<Scen
 			uint32_t first = gd_target.count;
 			uint32_t count = gd_source.count;
 			gd_target.count += gd_source.count;
+			target->indexEpoch++; target->contentRevision++;
+			source->indexEpoch++; source->contentRevision++;
 			editor->prog_gaussians_editing->launch(
 				"kernel_apply_transformation", 
 				{&editor->launchArgs, &gd_target, &transform, &first, &count, &_onlySelected }, 
@@ -650,12 +663,22 @@ void SplatEditor::applyTransformation(GaussianData& model, mat4 transformation, 
 	void* args[] = {&launchArgs, &model, &_transformation, &start, &model.count, &_onlySelected};
 
 	prog_gaussians_editing->launch("kernel_apply_transformation", args, model.count);
+	touchGaussianContent(model);
 }
 
 void SplatEditor::apply(GaussianData& model, ColorCorrection value){
 	void* args[] = {&launchArgs, &model, &value};
 
 	prog_gaussians_editing->launch("kernel_apply_colorCorrection", args, model.count);
+	touchGaussianContent(model);
+}
+
+void SplatEditor::touchGaussianContent(GaussianData& model, bool indicesChanged){
+	scene.process<SNSplats>([&](SNSplats* node){
+		if(&node->dmng.data != &model) return;
+		if(indicesChanged) node->indexEpoch++;
+		node->contentRevision++;
+	});
 }
 
 //void SplatEditor::setSelected(GaussianData& model){
@@ -917,6 +940,7 @@ void SplatEditor::deleteSelection(){
 
 		void* deletionmask = nullptr;
 		prog_gaussians_editing->launch("kernel_delete_selection", {&launchArgs, &node->dmng.data, &deletionmask}, node->dmng.data.count);
+		node->contentRevision++;
 	});
 }
 
@@ -945,6 +969,7 @@ void SplatEditor::deleteSelection_undoable(){
 		cuMemsetD8(cptr_deletionmask, 0, requiredBytes);
 
 		prog_gaussians_editing->launch("kernel_delete_selection", {&node->dmng.data, &cptr_deletionmask}, node->dmng.data.count);
+		node->contentRevision++;
 
 		undodata->nodes.push_back(node);
 		undodata->deletionmasks.push_back(cptr_deletionmask);
@@ -956,6 +981,7 @@ void SplatEditor::deleteSelection_undoable(){
 				SNSplats* node = undodata->nodes[i];
 				void* args[] = {&node->dmng.data, &undodata->deletionmasks[i]};
 				prog_gaussians_editing->launch("kernel_undelete_selection", args, node->dmng.data.count);
+				node->contentRevision++;
 			}
 		},
 		.redo = [=](){
@@ -963,6 +989,7 @@ void SplatEditor::deleteSelection_undoable(){
 				SNSplats* node = undodata->nodes[i];
 				void* deletionmask = nullptr;
 				prog_gaussians_editing->launch("kernel_delete_selection", {&node->dmng.data, &deletionmask}, node->dmng.data.count);
+				node->contentRevision++;
 			}
 		},
 	});
@@ -1094,6 +1121,7 @@ void SplatEditor::uploadSplats(SNSplats* node){
 		CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.scale              + sizeof(*gd.scale)             * numUploaded, splats->scale->ptr    + sizeof(*gd.scale)      * numUploaded , sizeof(*gd.scale)      * numToUpload));
 		CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.quaternion         + sizeof(*gd.quaternion)        * numUploaded, splats->rotation->ptr + sizeof(*gd.quaternion) * numUploaded , sizeof(*gd.quaternion) * numToUpload));
 		CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.color              + sizeof(*gd.color)             * numUploaded, splats->color->ptr    + sizeof(*gd.color)      * numUploaded , sizeof(*gd.color)      * numToUpload));
+		CURuntime::check(cuMemsetD32((CUdeviceptr)(gd.flags + numUploaded), 0, numToUpload));
 
 		if(gd.shDegree > 0){
 			int64_t shBytesPerSplat = gd.numSHCoefficients * sizeof(float);
@@ -1106,14 +1134,15 @@ void SplatEditor::uploadSplats(SNSplats* node){
 
 		gd.count += numToUpload;
 		gd.numUploaded += numToUpload;
+		node->contentRevision++;
 
 		updateBoundingBox(node);
 		createOrUpdateThumbnail(node);
 	}
 	
 	bool lastSplatsUploaded = numToUpload > 0 && splats->numSplatsLoaded == splats->numSplats && gd.count == splats->numSplats;
-	if (lastSplatsUploaded) {
-		sortSplatsDevice(node);
+	if (lastSplatsUploaded || splats->readFailed.load()) {
+		if (gd.count) sortSplatsDevice(node);
 
 		// remove splats from node once loading is finished
 		node->splats = nullptr;
@@ -1326,6 +1355,8 @@ void SplatEditor::sortSplatsDevice(SNSplats* node, bool putDeletedLast){
 	cuMemFree(cptr_tmpstorage);
 
 	node->dirty = true;
+	node->indexEpoch++;
+	node->contentRevision++;
 
 	printElapsedTime("duration sort splats", t_start);
 }
@@ -1430,12 +1461,19 @@ Uniforms SplatEditor::getUniforms(){
 	uniforms.showRing                 = settings.showRing;
 	uniforms.makePoints               = settings.makePoints;
 	uniforms.rendermode               = settings.rendermode;
+	uniforms.splatRenderer             = settings.splatRenderer;
 	uniforms.frontToBack              = settings.frontToBack;
 	uniforms.sortEnabled              = settings.sort;
 	uniforms.splatSize                = settings.splatSize;
 	uniforms.cullSmallSplats          = settings.cullSmallSplats;
+	uniforms.coreTailK                = settings.coreTailK;
+	uniforms.coreTailCoreAlphaThreshold = settings.coreTailCoreAlphaThreshold;
+	uniforms.coreTailCoreOpacity      = settings.coreTailCoreOpacity;
 	uniforms.brushColorMode           = settings.brushColorMode;
 	uniforms.intersectionMode         = settings.intersectionMode;
+	uniforms.measurementDepthMode     = settings.measurementDepthMode;
+	uniforms.measurementTransmittanceThreshold = settings.measurementTransmittanceThreshold;
+	uniforms.enableRaDeGeometry       = settings.enableRaDeGeometry;
 
 	uniforms.inset.show               = settings.showInset;
 	uniforms.inset.start              = {16 * 60, 16 * 50};
@@ -1480,6 +1518,10 @@ CommonLaunchArgs SplatEditor::getCommonLaunchArgs(){
 	launchArgs.uniforms              = getUniforms();
 	launchArgs.state                 = (DeviceState*)cptr_state;
 	launchArgs.mouseEvents           = Runtime::mouseEvents;
+	if(settings.measurementProfilePixelLocked){
+		launchArgs.mouseEvents.pos_x = float(settings.measurementProfilePixelX);
+		launchArgs.mouseEvents.pos_y = float(settings.measurementProfilePixelY);
+	}
 	launchArgs.mouseEvents_prev      = mouse_prev;
 	launchArgs.keys                  = (Keys*)cptr_keys;
 	launchArgs.keyEvents             = keyEvents;
@@ -1491,6 +1533,14 @@ CommonLaunchArgs SplatEditor::getCommonLaunchArgs(){
 	
 	return launchArgs;
 };
+
+static CudaModularProgram* compileEditorCudaProgram(const string& path) {
+	CudaModularProgram::CudaModularProgramArgs args{.modules = {path}};
+#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+	args.compileOptions.emplace_back("-DSPLATSHOP_ENABLE_GAUSSIAN_SELECTOR=1");
+#endif
+	return new CudaModularProgram(args);
+}
 
 void SplatEditor::initCudaProgram(){
 
@@ -1552,12 +1602,24 @@ void SplatEditor::initCudaProgram(){
 	for(Program program : programs){
 		string filename = fs::path(program.path).filename().string();
 		string cubinPath = format("./cubins/{}.cubin", filename);
+		// Mixed-scene kernels use a new launch signature and point layout.
+		if (program.ptr == &prog_points || program.ptr == &prog_triangles)
+			cubinPath = format("./cubins/{}.hybrid-v1.cubin", filename);
+		if (program.ptr == &prog_gaussians_rendering || program.ptr == &prog_gaussians_editing)
+			cubinPath = format("./cubins/{}.tsog-v1.cubin", filename);
+		bool usePrecompiledCubin = fs::exists(cubinPath);
+		#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+		// HostDeviceInterface structs gain selector fields in an ON build.  Every
+		// module that takes those structs by value must use the identical ABI;
+		// shipped cubins and selectively-defined macros would misalign arguments.
+		usePrecompiledCubin = false;
+		#endif
 
-		if(fs::exists(cubinPath)){
+		if(usePrecompiledCubin){
 			auto buffer = readBinaryFile(cubinPath);
 			*program.ptr = CudaModularProgram::fromCubin(buffer->data, buffer->size);
 		}else{
-			*program.ptr = new CudaModularProgram({program.path});
+			*program.ptr = compileEditorCudaProgram(program.path);
 		}
 	}
 
@@ -1715,7 +1777,12 @@ void SplatEditor::drawGUI() {
 	if(!settings.hideGUI){
 		makeMenubar();
 		makeToolbar();
+		makeCoreTailControls();
+		makeRaDeGeometryControls();
+		makeMeasurementOverlay();
 		makeDevGUI();
+		makeDevFeaturesGUI();
+		cameraStudio->drawGui();
 		makeEditingGUI();
 		makeColorCorrectionGui();
 		makeStats();
@@ -1774,6 +1841,7 @@ void SplatEditor::drawGUI() {
 				settings.hideGUI = !settings.hideGUI;
 			}
 		}
+
 		ImGui::End();
 		
 		ImGui::PopStyleColor(2);
@@ -1781,6 +1849,77 @@ void SplatEditor::drawGUI() {
 	}
 
 	
+}
+
+void SplatEditor::makeMeasurementOverlay(){
+	auto projectToScreen = [](vec3 point, ImVec2& screenPosition){
+		vec4 clipPosition = mat4(GLRenderer::camera->proj) * mat4(GLRenderer::camera->view) * vec4(point, 1.0f);
+		if(clipPosition.w <= 0.0f) return false;
+
+		vec3 ndc = vec3(clipPosition) / clipPosition.w;
+		screenPosition = {
+			(ndc.x * 0.5f + 0.5f) * GLRenderer::width,
+			(1.0f - (ndc.y * 0.5f + 0.5f)) * GLRenderer::height,
+		};
+		return true;
+	};
+
+	ImDrawList* overlayDrawList = ImGui::GetBackgroundDrawList();
+	ImU32 measurementColor = IM_COL32(255, 216, 0, 255);
+
+	for(size_t i = 0; i < measurements.size(); ){
+		auto measurement = measurements[i];
+		ImVec2 startScreen;
+		ImVec2 endScreen;
+		bool startVisible = projectToScreen(measurement.start, startScreen);
+		bool endVisible = projectToScreen(measurement.end, endScreen);
+		if(startVisible && endVisible){
+			overlayDrawList->AddLine(startScreen, endScreen, measurementColor, 1.5f);
+			overlayDrawList->AddCircleFilled(startScreen, 7.0f, measurementColor);
+			overlayDrawList->AddCircleFilled(endScreen, 7.0f, measurementColor);
+		}
+
+		vec3 midpoint = (measurement.start + measurement.end) * 0.5f;
+		vec4 clipPosition = mat4(GLRenderer::camera->proj) * mat4(GLRenderer::camera->view) * vec4(midpoint, 1.0f);
+
+		if(clipPosition.w <= 0.0f){
+			i++;
+			continue;
+		}
+
+		vec3 ndc = vec3(clipPosition) / clipPosition.w;
+		if(glm::abs(ndc.x) > 1.0f || glm::abs(ndc.y) > 1.0f){
+			i++;
+			continue;
+		}
+
+		ImVec2 position = {
+			(ndc.x * 0.5f + 0.5f) * GLRenderer::width,
+			(1.0f - (ndc.y * 0.5f + 0.5f)) * GLRenderer::height - 30.0f,
+		};
+
+		string windowName = format("Measurement Overlay##{}", i);
+		ImGui::SetNextWindowPos(position, ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+		ImGui::SetNextWindowBgAlpha(0.75f);
+		ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+			ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav |
+			ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+		bool shouldClose = false;
+		if(ImGui::Begin(windowName.c_str(), nullptr, flags)){
+			float distance = glm::length(measurement.end - measurement.start);
+			ImGui::Text("%.4f units", distance);
+			ImGui::SameLine();
+			shouldClose = ImGui::SmallButton("Close");
+		}
+		ImGui::End();
+
+		if(shouldClose){
+			measurements.erase(measurements.begin() + i);
+		}else{
+			i++;
+		}
+	}
 }
 
 CudaGlMappings SplatEditor::mapCudaGl(shared_ptr<GLTexture> source){
@@ -1951,10 +2090,12 @@ void SplatEditor::filter(SNSplats* source, SNSplats* target, FilterRules _rules)
 
 		void* changedmask = nullptr;
 		prog_gaussians_editing->launch(
-			"kernel_deselect", 
+			"kernel_deselect",
 			{&launchArgs, &target->dmng.data, &changedmask}, 
 			target->dmng.data.count
 		);
+		target->indexEpoch++;
+		target->contentRevision++;
 	}
 
 	cuMemFree(cptr_counter);
@@ -2184,6 +2325,8 @@ void SplatEditor::applyDeletion(){
 
 		node->dmng.data.count = numNondeleted;
 		node->dmng.commit(numNondeleted);
+		node->indexEpoch++;
+		node->contentRevision++;
 
 	});
 
@@ -2324,6 +2467,7 @@ int32_t SplatEditor::getNumDeletedSplats(){
 #include "gui/toolbar.h"
 #include "gui/guivr.h"
 #include "gui/editing.h"
+#include "gui/devFeatures.h"
 #include "gui/dev.h"
 #include "gui/debugInfo.h"
 #include "gui/assets.h"

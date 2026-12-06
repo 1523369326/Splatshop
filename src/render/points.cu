@@ -24,88 +24,35 @@ namespace std{
 
 #include "../HostDeviceInterface.h"
 
-// from: https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/
-__device__ __inline__ 
-int warpReduceMax(float val) {
-
-	for (int offset = warpSize / 2; offset > 0; offset /= 2){
-		val = max(val, __shfl_down_sync(0xFFFFFFFF, val, offset, 32));
-	}
-
-	return val;
-}
-
-__device__ __inline__ 
-int warpReduceMin(float val) {
-
-	for (int offset = warpSize / 2; offset > 0; offset /= 2){
-		val = min(val, __shfl_down_sync(0xFFFFFFFF, val, offset, 32));
-	}
-
-	return val;
-}
-
 extern "C" __global__
-void kernel_drawPoints(CommonLaunchArgs args, PointData points, RenderTarget target){
-
-	auto grid = cg::this_grid();
-
-	auto uniforms = args.uniforms;
-
-	vec3 origin = vec3(inverse(target.view) * vec4(0.0, 0.0, 0.0, 1.0));
-
-	int index = grid.thread_rank();
-
-	if(index >= points.count) return;
-
-	vec3 pos = points.position[index];
+void kernel_drawPoints(PointData points, RenderTarget target) {
+	uint32_t index = cg::this_grid().thread_rank();
+	if (index >= points.count) return;
 	uint32_t flags = points.flags[index];
-	uint32_t color = points.color[index];
-	uint8_t* rgba = (uint8_t*)&color;
+	if (flags & FLAGS_DELETED) return;
 
-	bool isSelected = flags & FLAGS_SELECTED;
-	bool isErased = flags & FLAGS_DELETED;
+	vec4 view = target.view * (points.transform * vec4(points.position[index], 1.0f));
+	float depth = -view.z;
+	if (!(depth > 0.0f)) return;
+	vec4 clip = target.proj * view;
+	vec2 screen = (vec2(clip) / clip.w * 0.5f + 0.5f) * vec2(target.width, target.height);
+	int size = clamp(points.pixelSize, 1, 16);
+	if (!(screen.x >= -size && screen.x < target.width + size &&
+		screen.y >= -size && screen.y < target.height + size)) return;
 
-	if(isSelected){ 
-		// color = 0x000000ff;
-		rgba[0] = clamp(rgba[0] * 1.5f + 50.1f, 0.0f, 255.0f);
+	uint32_t color = points.color[index] | 0xff000000u;
+	if ((flags & FLAGS_SELECTED) && !target.cameraPreview) {
+		uint32_t red = min(uint32_t((color & 255u) * 1.5f + 50.1f), 255u);
+		color = (color & 0xffffff00u) | red;
 	}
-	if(isErased) return;
-
-	mat4 transform = target.proj * target.view * points.transform;
-	vec4 ndc = transform * vec4(pos, 1.0f);
-	vec2 imgCoords = vec2(
-		(0.5f * (ndc.x / ndc.w) + 0.5f) * target.width,
-		(0.5f * (ndc.y / ndc.w) + 0.5f) * target.height
-	);
-
-	if(ndc.w < 0.0f) return;
-
-	float size = 0.5f;
-
-	for(float dx = -size; dx <= size; dx += 1.0f)
-	for(float dy = -size; dy <= size; dy += 1.0f)
-	{
-		vec2 coord = imgCoords + vec2{dx, dy};
-
-		if(coord.x < 0.0f || coord.x >= target.width) continue;
-		if(coord.y < 0.0f || coord.y >= target.height) continue;
-
-		int pixelID = int(coord.x) + int(coord.y) * target.width;
-
-		uint32_t udepth = __float_as_uint(ndc.w);
-		// uint32_t udepth = __float_as_uint(2.0f);
-		uint64_t pixel = (uint64_t(udepth) << 32) | color;
-
-		uint64_t oldPixel = target.framebuffer[pixelID];
-
-		if(pixel < oldPixel){
-			atomicMin(&target.framebuffer[pixelID], pixel);
+	uint64_t pixel = (uint64_t(__float_as_uint(depth)) << 32) | color;
+	ivec2 first(int(ceilf(screen.x - 0.5f * size)), int(ceilf(screen.y - 0.5f * size)));
+	for (int y = max(first.y, 0); y < min(first.y + size, target.height); ++y) {
+		for (int x = max(first.x, 0); x < min(first.x + size, target.width); ++x) {
+			atomicMin(&target.framebuffer[x + y * target.width], pixel);
 		}
 	}
-
 }
-
 extern "C" __global__
 void kernel_compute_boundingbox(CommonLaunchArgs args, PointData model, vec3& min, vec3& max){
 
@@ -295,166 +242,5 @@ void kernel_update_model(CommonLaunchArgs args, RenderTarget target, PointData m
 			
 		// }
 	});
-
-}
-
-
-extern "C" __global__
-void kernel_hqs_depth(
-	CommonLaunchArgs args, PointData points, 
-	RenderTarget target, 
-	uint32_t* fb_depth,
-	uint32_t* fb_color,
-	float pointSize
-){
-	auto grid = cg::this_grid();
-	int index = grid.thread_rank();
-
-	if(index >= points.count) return;
-
-	vec3 pos = points.position[index];
-	uint32_t flags = points.flags[index];
-	uint32_t color = points.color[index];
-	uint8_t* rgba = (uint8_t*)&color;
-
-	bool isSelected = flags & FLAGS_SELECTED;
-	bool isErased = flags & FLAGS_DELETED;
-
-	if(isSelected){ 
-		// color = 0x000000ff;
-		rgba[0] = clamp(rgba[0] * 1.5f + 50.1f, 0.0f, 255.0f);
-	}
-	if(isErased) return;
-
-	mat4 transform = target.proj * target.view * points.transform;
-	vec4 ndc = transform * vec4(pos, 1.0f);
-	vec2 imgCoords = vec2(
-		(0.5f * (ndc.x / ndc.w) + 0.5f) * target.width,
-		(0.5f * (ndc.y / ndc.w) + 0.5f) * target.height
-	);
-
-	if(ndc.w < 0.0f) return;
-
-	// float pointSize = 0.5f;
-	pointSize = 0.0f;
-
-	for(float dx = -pointSize; dx <= pointSize; dx += 1.0f)
-	for(float dy = -pointSize; dy <= pointSize; dy += 1.0f)
-	{
-		vec2 coord = imgCoords + vec2{dx, dy};
-
-		if(coord.x < 0.0f || coord.x >= target.width) continue;
-		if(coord.y < 0.0f || coord.y >= target.height) continue;
-
-		int pixelID = int(coord.x) + int(coord.y) * target.width;
-
-		uint32_t udepth = __float_as_uint(ndc.w);
-
-		uint64_t old = fb_depth[pixelID];
-
-		if(udepth < old){
-			atomicMin(&fb_depth[pixelID], udepth);
-		}
-	}
-
-}
-
-extern "C" __global__
-void kernel_hqs_color(
-	CommonLaunchArgs args, PointData points, 
-	RenderTarget target, 
-	uint32_t* fb_depth,
-	uint32_t* fb_colors,
-	float pointSize
-){
-	auto grid = cg::this_grid();
-	int index = grid.thread_rank();
-
-	if(index >= points.count) return;
-
-	vec3 pos = points.position[index];
-	uint32_t flags = points.flags[index];
-	uint32_t color = points.color[index];
-	uint8_t* rgba = (uint8_t*)&color;
-
-	bool isSelected = flags & FLAGS_SELECTED;
-	bool isErased = flags & FLAGS_DELETED;
-
-	if(isSelected){ 
-		// color = 0x000000ff;
-		rgba[0] = clamp(rgba[0] * 1.5f + 50.1f, 0.0f, 255.0f);
-	}
-	if(isErased) return;
-
-	mat4 transform = target.proj * target.view * points.transform;
-	vec4 ndc = transform * vec4(pos, 1.0f);
-	vec2 imgCoords = vec2(
-		(0.5f * (ndc.x / ndc.w) + 0.5f) * target.width,
-		(0.5f * (ndc.y / ndc.w) + 0.5f) * target.height
-	);
-
-	if(ndc.w < 0.0f) return;
-
-	// float size = 0.5f;
-	pointSize = 0.0f;
-
-	for(float dx = -pointSize; dx <= pointSize; dx += 1.0f)
-	for(float dy = -pointSize; dy <= pointSize; dy += 1.0f)
-	{
-		vec2 coord = imgCoords + vec2{dx, dy};
-
-		if(coord.x < 0.0f || coord.x >= target.width) continue;
-		if(coord.y < 0.0f || coord.y >= target.height) continue;
-
-		int pixelID = int(coord.x) + int(coord.y) * target.width;
-
-		float depth = ndc.w;
-		float referenceDepth = __uint_as_float(fb_depth[pixelID]) * 1.01f;
-
-		if(depth <= referenceDepth){
-			atomicAdd(&fb_colors[4 * pixelID + 0], rgba[0]);
-			atomicAdd(&fb_colors[4 * pixelID + 1], rgba[1]);
-			atomicAdd(&fb_colors[4 * pixelID + 2], rgba[2]);
-			atomicAdd(&fb_colors[4 * pixelID + 3], 1);
-		}
-	}
-
-}
-
-extern "C" __global__
-void kernel_hqs_normalize(
-	CommonLaunchArgs args,
-	RenderTarget target, 
-	uint32_t* fb_depth,
-	uint32_t* fb_colors
-){
-	auto grid = cg::this_grid();
-	int pixelID = grid.thread_rank();
-
-	int numPixels = target.width * target.height;
-
-	if(pixelID >= numPixels) return;
-	
-	uint32_t udepth = fb_depth[pixelID];
-	float depth = __uint_as_float(udepth);
-	uint32_t R = fb_colors[4 * pixelID + 0];
-	uint32_t G = fb_colors[4 * pixelID + 1];
-	uint32_t B = fb_colors[4 * pixelID + 2];
-	uint32_t count = fb_colors[4 * pixelID + 3];
-
-	uint32_t color = 0;
-	uint8_t* rgba = (uint8_t*)&color;
-
-	rgba[0] = R / count;
-	rgba[1] = G / count;
-	rgba[2] = B / count;
-	rgba[3] = 255;
-
-	uint32_t referenceDepth = __uint_as_float(target.framebuffer[pixelID] >> 32);
-
-	if(depth < referenceDepth * 1.01f){
-		uint64_t pixel = uint64_t(depth) << 32 | uint64_t(color);
-		target.framebuffer[pixelID] = pixel;
-	}
 
 }

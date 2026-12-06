@@ -177,86 +177,8 @@ __half2 decode_basisvector_i16vec2_half2(glm::i16vec2 encoded){
 
 #endif
 
-// based on https://github.com/sjtuzq/point-radiance/blob/main/modules/sh.py (Differentiable Point-Based Radiance Fields for Efficient View Synthesis)
-// and Inria 3DGS forward.cu - computeColorFromSH() (3D Gaussian Splatting for Real-Time Radiance Field Rendering)
-vec3 getHarmonics(
-	int degree, 
-	int numCoefficients, 
-	vec3 camdir,
-	vec3* sh
-){
-	// SH coefficients from https://github.com/sjtuzq/point-radiance/blob/main/modules/sh.py
-	// (BSD 2-clause license), Copyright 2021 The PlenOctree Authors.
-	// constexpr float C0 = 0.28209479177387814;
-	constexpr float C1 = 0.4886025119029199;
-	constexpr float C2[] = {
-		 1.0925484305920792f,
-		-1.0925484305920792f,
-		 0.31539156525252005f,
-		-1.0925484305920792f,
-		 0.5462742152960396f
-	};
-	constexpr float C3[] = {
-		-0.5900435899266435f,
-		 2.890611442640554f,
-		-0.4570457994644658f,
-		 0.3731763325901154f,
-		-0.4570457994644658f,
-		 1.445305721320277f,
-		-0.5900435899266435f
-	};
-	constexpr float C4[] = {
-		 2.5033429417967046f,
-		-1.7701307697799304f,
-		 0.9461746957575601f,
-		-0.6690465435572892f,
-		 0.10578554691520431f,
-		-0.6690465435572892f,
-		 0.47308734787878004f,
-		-1.7701307697799304f,
-		 0.6258357354491761f,
-	};
-
-	float xx = camdir.x * camdir.x;
-	float yy = camdir.y * camdir.y;
-	float zz = camdir.z * camdir.z;
-	float xy = camdir.x * camdir.y; 
-	float yz = camdir.y * camdir.z; 
-	float xz = camdir.x * camdir.z;
-
-	vec3 result = {0.0f, 0.0f, 0.0f};
-
-	if(degree > 0){
-		result = result -
-			C1 * camdir.y * sh[0] + 
-			C1 * camdir.z * sh[1] - 
-			C1 * camdir.x * sh[2];
-	}
-
-	if(degree > 1){
-		result = result +
-			C2[0] * xy * sh[3] +
-			C2[1] * yz * sh[4] +
-			C2[2] * (2.0f * zz - xx - yy) * sh[5] +
-			C2[3] * xz * sh[6] +
-			C2[4] * (xx - yy) * sh[7];
-	}
-
-	if(degree > 2){
-		result = result +
-			C3[0] * camdir.y * (3.0f * xx - yy) * sh[8] +
-			C3[1] * xy * camdir.z * sh[9] +
-			C3[2] * camdir.y * (4.0f * zz - xx - yy) * sh[10] +
-			C3[3] * camdir.z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh[11] +
-			C3[4] * camdir.x * (4.0f * zz - xx - yy) * sh[12] +
-			C3[5] * camdir.z * (xx - yy) * sh[13] +
-			C3[6] * camdir.x * (xx - 3.0f * yy) * sh[14];
-	}
-
-	return result;
-}
-
-
+#include "render/splat_color.cuh"
+#include "render/tsog_projection.cuh"
 
 // We need the same iteration logic for "touched" tiles in multiple kernels. 
 template <typename Function>
@@ -447,6 +369,31 @@ bool isDebugTile(int x, int y){
 	return x == dbgtile_x && y == dbgtile_y;
 }
 
+// Shared multi-view preprocessing. The object-space covariance is independent
+// of the camera, so build it once and let all four projection stages reuse it.
+extern "C" __global__
+void kernel_buildCov3D(GaussianData model){
+	int splatIndex = cg::this_grid().thread_rank();
+	if(splatIndex >= model.count || model.cov3d == nullptr) return;
+
+	vec4 quat = model.quaternion[splatIndex];
+	mat3 rotation = glm::mat3_cast(glm::quat(quat.x, quat.y, quat.z, quat.w));
+	mat3 scale = mat3(1.0f);
+	scale[0][0] = model.scale[splatIndex].x;
+	scale[1][1] = model.scale[splatIndex].y;
+	scale[2][2] = model.scale[splatIndex].z;
+	mat3 covariance = rotation * scale * scale * transpose(rotation);
+
+	Cov3DElements packed;
+	packed.m11 = covariance[0][0];
+	packed.m12 = covariance[0][1];
+	packed.m13 = covariance[0][2];
+	packed.m22 = covariance[1][1];
+	packed.m23 = covariance[1][2];
+	packed.m33 = covariance[2][2];
+	model.cov3d[splatIndex] = packed;
+}
+
 // stages the model for rasterization, meaning it creates tile fragments for each tile the splat overlaps, and adds it to the staging buffer.
 // Much of the math here is from https://github.com/mkkellogg/GaussianSplats3D
 extern "C" __global__
@@ -468,6 +415,7 @@ void kernel_stageSplats(
 	int splatIndex = grid.thread_rank();
 
 	if(splatIndex >= model.count) return;
+	if (model.tsogOpacity && !(model.tsogOpacity[splatIndex] >= 1.0f / 255.0f)) return;
 
 	mat4 world = model.transform;
 	mat4 view = target.view;
@@ -495,19 +443,22 @@ void kernel_stageSplats(
 	// if(grid.thread_rank() == 0) printf("%llu\n", uint64_t(model.depth));
 	// if(grid.thread_rank() == 0) printf("%llu\n", uint64_t(model.flags));
 
-	if(ndc.w <= 0.0f) return;
+	float cameraDepth = -viewPos.z;
+	if(target.projectionMode == PROJECTION_PERSPECTIVE && ndc.w <= 0.0f) return;
+	if(target.projectionMode == PROJECTION_ORTHOGRAPHIC && cameraDepth <= 0.0f) return;
 	// Early-Discard gaussians whose position is far outside the frustum 
 	if(ndc.x < -1.5f || ndc.x >  1.5f) return;
 	if(ndc.y < -1.5f || ndc.y >  1.5f) return;
 
-	vec4 color = model.color[splatIndex].normalized();
+
+	vec4 color = sampleSplatColor(model, splatIndex, worldView);
 
 	// WIP: SHs not yet robust under model and splat transformations
 	constexpr int updateOverXFrames = 10;
 	// if(false)
-	if(splatIndex % updateOverXFrames == args.uniforms.frameCount % updateOverXFrames)
+	if(target.cameraPreview || splatIndex % updateOverXFrames == args.uniforms.frameCount % updateOverXFrames)
 	if(!target.isRight)
-	if(model.shDegree > 0 ){
+	if(!model.tsogDC && model.shDegree > 0){
 		// if(splatIndex == 0) printf("model.numSHCoefficients: %d \n", model.numSHCoefficients);
 		// int64_t offset = splatIndex * 45;
 		int64_t offset = splatIndex * model.numSHCoefficients;
@@ -525,7 +476,7 @@ void kernel_stageSplats(
 		vec3 camdir = normalize(vec3(worldPos) - camPos);
 		camdir = vec3((inverse(model.transform)) * vec4(camdir, 0.0f));
 		camdir = normalize(camdir);
-		harmonics = vec4(getHarmonics(model.shDegree, model.numSHCoefficients, camdir, shs), 0.0f);
+		harmonics = vec4(getHarmonics(model.shDegree, camdir, shs), 0.0f);
 
 		// vec3 d_scale;
 		// quat d_rotation;
@@ -540,7 +491,7 @@ void kernel_stageSplats(
 		// vec3 shs_transformed[15];
 		// rotateSH(model.shDegree, shs, shs_transformed, rotation);
 
-		// harmonics = vec4(getHarmonics(model.shDegree, model.numSHCoefficients, camdir, shs_transformed), 0.0f);
+		// harmonics = vec4(getHarmonics(model.shDegree, camdir, shs_transformed), 0.0f);
 
 		vec4 colBaked = color + 1.0f * harmonics;
 		// vec4 colBaked = 50.0f * harmonics;
@@ -552,12 +503,13 @@ void kernel_stageSplats(
 			(uint32_t(clamp(256.0f * colBaked.g, 0.0f, 255.0f)) <<  8) |
 			(uint32_t(clamp(256.0f * colBaked.b, 0.0f, 255.0f)) << 16) |
 			(uint32_t(clamp(256.0f * colBaked.a, 0.0f, 255.0f)) << 24);
-		model.color_resolved[splatIndex] = C;
+		if(target.cameraPreview) color = colBaked;
+		else model.color_resolved[splatIndex] = C;
 
 		// color = colBaked;
 	}
 
-	if(model.shDegree > 0 )
+	if(!model.tsogDC && model.shDegree > 0 && !target.cameraPreview)
 	{
 		uint32_t C = model.color_resolved[splatIndex];
 
@@ -585,7 +537,75 @@ void kernel_stageSplats(
 	scale[1][1] = model.scale[splatIndex].y;
 	scale[2][2] = model.scale[splatIndex].z;
 
-	mat3 cov3D = rotation * scale * scale * transpose(rotation);
+	mat3 cov3D;
+	if(target.usePrecomputedCov3D && model.cov3d != nullptr){
+		Cov3DElements packed = model.cov3d[splatIndex];
+		cov3D = mat3(
+			packed.m11, packed.m12, packed.m13,
+			packed.m12, packed.m22, packed.m23,
+			packed.m13, packed.m23, packed.m33);
+	}else{
+		cov3D = rotation * scale * scale * transpose(rotation);
+	}
+
+	// RaDe-GS: build the ray-space plane once per Gaussian.  The standard
+	// renderer below evaluates this plane for every Gaussian-pixel pair.
+	// OpenGL view space looks along -Z, so flip that axis before applying the
+	// ray-space derivation (whose positive third axis is camera distance).
+	vec3 rayPlane = vec3(0.0f);
+	vec3 normal = vec3(0.0f, 0.0f, -1.0f);
+	if(args.uniforms.enableRaDeGeometry){
+		vec2 rayFocal = vec2(
+			proj[0][0] * target.width * 0.5f,
+			proj[1][1] * target.height * 0.5f);
+		vec3 rayCenter = vec3(viewPos.x, viewPos.y, -viewPos.z);
+		float zc = rayCenter.z;
+		float tc = length(rayCenter);
+		float minimumScale = min(model.scale[splatIndex].x, min(model.scale[splatIndex].y, model.scale[splatIndex].z));
+		if(zc > 1e-6f && tc > 1e-6f && minimumScale > 1e-6f){
+			mat3 cameraFlip(1.0f);
+			cameraFlip[2][2] = -1.0f;
+			mat3 modelToRayCamera = cameraFlip * mat3(worldView);
+			// Construct Sigma'_inv as A^T A instead of directly inverting the
+			// covariance. This mirrors RaDe-GS and is stable for thin splats.
+			mat3 inverseScale(1.0f);
+			inverseScale[0][0] = 1.0f / model.scale[splatIndex].x;
+			inverseScale[1][1] = 1.0f / model.scale[splatIndex].y;
+			inverseScale[2][2] = 1.0f / model.scale[splatIndex].z;
+			mat3 inverseCovarianceFactor = inverseScale * transpose(rotation) * inverse(modelToRayCamera);
+			mat3 inverseCovarianceRayCamera = transpose(inverseCovarianceFactor) * inverseCovarianceFactor;
+
+			float u = rayCenter.x / zc;
+			float v = rayCenter.y / zc;
+			vec3 uvh = vec3(u, v, 1.0f);
+			vec3 q = inverseCovarianceRayCamera * uvh;
+			float qLength = length(q);
+			if(qLength > 1e-8f && isfinite(qLength)){
+				vec3 qNormalized = q / qLength;
+				float u2 = u * u;
+				float v2 = v * v;
+				float uv = u * v;
+				float rayLength2 = u2 + v2 + 1.0f;
+				float factor = tc / rayLength2;
+				float denominator = max(dot(qNormalized, uvh), 1e-7f);
+				mat3 nJInverse = mat3(
+					v2 + 1.0f, -uv, 0.0f,
+					-uv, u2 + 1.0f, 0.0f,
+					-u, -v, 0.0f);
+				vec3 plane = nJInverse * (qNormalized / denominator);
+				rayPlane = vec3(plane.x * factor / rayFocal.x, plane.y * factor / rayFocal.y, tc);
+
+				vec3 rayNormal = vec3(-plane.x * factor, -plane.y * factor, -1.0f);
+				mat3 nJ = mat3(
+					1.0f / zc, 0.0f, -rayCenter.x / (zc * zc),
+					0.0f, 1.0f / zc, -rayCenter.y / (zc * zc),
+					rayCenter.x / tc, rayCenter.y / tc, rayCenter.z / tc);
+				vec3 surfaceNormal = nJ * rayNormal;
+				float normalLength = length(surfaceNormal);
+				if(normalLength > 1e-8f && isfinite(normalLength)) normal = surfaceNormal / normalLength;
+			}
+		}
+	}
 
 	// check lower bitrates
 	// float* floats = (float*)&cov3D;
@@ -619,12 +639,21 @@ void kernel_stageSplats(
 		proj[0][0] * target.width * 0.5f,
 		proj[1][1] * target.height * 0.5f
 	);
-	float s = 1.0f / (viewPos.z * viewPos.z);
-	mat3 J = mat3(
-		focal.x / viewPos.z   , 0.0f                  , -(focal.x * viewPos.x) * s,
-		0.0f                  , focal.y / viewPos.z   , -(focal.y * viewPos.y) * s,
-		0.0f                  , 0.0f                  , 0.0f
-	);
+	mat3 J;
+	if(target.projectionMode == PROJECTION_ORTHOGRAPHIC){
+		// Constant orthographic Jacobian. With axis-aligned front/top/side
+		// cameras this reduces to selecting the corresponding Cov3D components.
+		J = mat3(
+			focal.x, 0.0f, 0.0f,
+			0.0f, focal.y, 0.0f,
+			0.0f, 0.0f, 0.0f);
+	}else{
+		float s = 1.0f / (viewPos.z * viewPos.z);
+		J = mat3(
+			focal.x / viewPos.z, 0.0f, -(focal.x * viewPos.x) * s,
+			0.0f, focal.y / viewPos.z, -(focal.y * viewPos.y) * s,
+			0.0f, 0.0f, 0.0f);
+	}
 
 	mat3 W = transpose(mat3(worldView));
 	mat3 T = W * J;
@@ -638,38 +667,37 @@ void kernel_stageSplats(
 	float a = cov2Dv.x;
 	float d = cov2Dv.z;
 	float b = cov2Dv.y;
-	float D = a * d - b * b;
-	float trace = a + d;
-	float traceOver2 = 0.5f * trace;
-	float term2 = sqrt(max(0.1f, traceOver2 * traceOver2 - D));
-	float eigenValue1 = traceOver2 + term2;
-	float eigenValue2 = traceOver2 - term2;
+	float eigenValue1, eigenValue2;
+	vec2 eigenVector1;
+	if (model.tsogDC) {
+		eigenVector1 = tsogProjectedAxes(a, b, d, eigenValue1, eigenValue2);
+	} else {
+		float D = a * d - b * b;
+		float trace = a + d;
+		float traceOver2 = 0.5f * trace;
+		float term2 = sqrt(max(0.1f, traceOver2 * traceOver2 - D));
+		eigenValue1 = traceOver2 + term2;		// λ₁
+		eigenValue2 = traceOver2 - term2;		// λ₂
 
-	// eigenValue1 = max(eigenValue1, 0.1f);
-	// eigenValue2 = max(eigenValue2, 0.1f);
+		if(args.uniforms.cullSmallSplats){
+			// clip tiny gaussians
+			if(eigenValue1 < 0.02f) return;
+			if(eigenValue2 < 0.02f) return;
+		}else{
+			eigenValue1 = max(eigenValue1, 0.001f);
+			eigenValue2 = max(eigenValue2, 0.001f);
 
-	if(args.uniforms.cullSmallSplats){
-		// clip tiny gaussians
-		if(eigenValue1 < 0.02f) return;
-		if(eigenValue2 < 0.02f) return;
-	}else{
-		eigenValue1 = max(eigenValue1, 0.001f);
-		eigenValue2 = max(eigenValue2, 0.001f);
-
-		// reduce opacity of small splats
-		if(eigenValue1 == 0.001f) color.a *= 0.15f;
-		if(eigenValue2 == 0.001f) color.a *= 0.15f;
-
-		// cull small splats with little opacity?
+			// reduce opacity of small splats
+			if(eigenValue1 == 0.001f) color.a *= 0.15f;
+			if(eigenValue2 == 0.001f) color.a *= 0.15f;
+		}
+		eigenVector1 = normalize(vec2(b, eigenValue1 - a));
 	}
-	// if(color.a < 10.0f / 256.0f) return;
 
 	if(args.uniforms.makePoints){
 		if(eigenValue1 < 0.105f) return;
 		if(eigenValue2 < 0.105f) return;
 	}
-
-	vec2 eigenVector1 = normalize(vec2(b, eigenValue1 - a));
 	vec2 eigenVector2 = vec2(eigenVector1.y, -eigenVector1.x);
 
 	float splatScale = args.uniforms.splatSize;
@@ -687,14 +715,14 @@ void kernel_stageSplats(
 	decode_stagedata(tmp, basisVector1, basisVector2, tmpdepth);
 
 	// discard small splats with low opacity
-	if(args.uniforms.cullSmallSplats)
+	if(!model.tsogDC && args.uniforms.cullSmallSplats)
 	if(length(_basisVector1) < 5.0f)
 	if(length(_basisVector2) < 5.0f)
 	{
 		if(color.a < 0.2f) return;
 	}
 
-	float depth = ndc.w;
+	float depth = target.projectionMode == PROJECTION_ORTHOGRAPHIC ? cameraDepth : ndc.w;
 	vec2 _pixelCoord = {
 		((ndc.x) * 0.5f + 0.5f) * target.width,
 		((ndc.y) * 0.5f + 0.5f) * target.height
@@ -730,9 +758,10 @@ void kernel_stageSplats(
 	tile_start.y = max(tile_start.y, 0);
 	tile_end.y = min(tile_end.y, int(tiles_y) - 1);
 
-	color = applyColorCorrection(color, colorCorrection);
+	if (!model.tsogDC) color = applyColorCorrection(color, colorCorrection);
 
 	uint32_t flags = model.flags[splatIndex];
+	if(target.cameraPreview) flags &= ~(FLAGS_SELECTED | FLAGS_HIGHLIGHTED | FLAGS_HIGHLIGHTED_NEGATIVE);
 
 	{ // HANDLE FLAGS
 
@@ -777,11 +806,28 @@ void kernel_stageSplats(
 	// initializes <numVisibleSplats> elements with ordering[index] = index;
 	uint32_t visibleSplatID = atomicAdd(visibleSplatCounter, 1);
 	ordering[visibleSplatID] = visibleSplatID;
+	#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+	if(target.selectorStageRows){
+		target.selectorStageRows[visibleSplatID] = model.selectorTarget
+			? (model.selectorLocalToSnapshot ? model.selectorLocalToSnapshot[uint32_t(splatIndex)] : model.selectorSnapshotBase + uint32_t(splatIndex))
+			: 0xffffffffu;
+	}
+	if(model.selectorPreviewWords && model.selectorTarget){
+		const uint64_t word = model.selectorPreviewWords[uint32_t(splatIndex) >> 6];
+		if((word >> (uint32_t(splatIndex) & 63u)) & 1ull){
+			// Preview is an independent visualization channel; it never mutates
+			// FLAGS_SELECTED or the stored Gaussian color/SH.
+			color = mix(color, vec4(0.05f, 1.0f, 0.20f, color.a), 0.65f);
+		}
+	}
+	#endif
 
 	StageData stuff;
 	stuff.imgPos_encoded       = pixelCoord_encoded;
-	stuff.flags                = flags;
-	stuff.color                = to32BitColor(color);
+	stuff.color = packStagedColor(color, model.tsogDC != nullptr, flags);
+	stuff.flags = flags;
+	stuff.rayPlane             = rayPlane;
+	stuff.normal               = normal;
 	
 	encode_stagedata(stuff, _basisVector1, _basisVector2, depth);
 
@@ -838,6 +884,7 @@ void kernel_stageSplats_perspectivecorrect(
 	constexpr int BLOCK_SIZE = TILE_SIZE_PERSPCORRECT * TILE_SIZE_PERSPCORRECT;
 
 	if(splatIndex >= model.count) return;
+	if (model.tsogOpacity && !(model.tsogOpacity[splatIndex] >= 1.0f / 255.0f)) return;
 
 	mat4 world = model.transform;
 	mat4 view = target.view;
@@ -849,19 +896,20 @@ void kernel_stageSplats_perspectivecorrect(
 	float z_view = dot(M3, splatPos);
 	if (z_view < 0.2f || z_view > 1000.0f) return;
 
-	vec4 color = model.color[splatIndex].normalized();
+
+	vec4 color = sampleSplatColor(model, splatIndex, worldView);
 	if (color.a < MIN_ALPHA_THRESHOLD) return;
 
 	// WIP: SHs not yet robust under model and splat transformations
 	constexpr int updateOverXFrames = 10;
-	if (splatIndex % updateOverXFrames == args.uniforms.frameCount % updateOverXFrames)
-	if (model.shDegree > 0) {
+	if (target.cameraPreview || splatIndex % updateOverXFrames == args.uniforms.frameCount % updateOverXFrames)
+	if (!model.tsogDC && model.shDegree > 0) {
 		int64_t offset = splatIndex * model.numSHCoefficients;
 		vec3* shs = (vec3*)(model.sphericalHarmonics + offset);
 
 		vec3 camPos_model = -worldView[3] * mat3(worldView); // same as inverse(worldView)[3] -> differences are smaller than 0.000001f
 		vec3 viewdir = normalize(vec3(splatPos) - camPos_model);
-		vec4 harmonics = vec4(getHarmonics(model.shDegree, model.numSHCoefficients, viewdir, shs), 0.0f);
+		vec4 harmonics = vec4(getHarmonics(model.shDegree, viewdir, shs), 0.0f);
 		
 		vec4 colBaked = color + harmonics;
 		colBaked = glm::max(colBaked, 0.0f);
@@ -872,10 +920,11 @@ void kernel_stageSplats_perspectivecorrect(
 			(uint32_t(clamp(256.0f * colBaked.g, 0.0f, 255.0f)) <<  8) |
 			(uint32_t(clamp(256.0f * colBaked.b, 0.0f, 255.0f)) << 16) |
 			(uint32_t(clamp(256.0f * colBaked.a, 0.0f, 255.0f)) << 24);
-		model.color_resolved[splatIndex] = C;
+		if(target.cameraPreview) color = colBaked;
+		else model.color_resolved[splatIndex] = C;
 	}
 
-	if (model.shDegree > 0) {
+	if (!model.tsogDC && model.shDegree > 0 && !target.cameraPreview) {
 		uint32_t C = model.color_resolved[splatIndex];
 		color.r = float((C >>  0) & 0xff) / 256.0f;
 		color.g = float((C >>  8) & 0xff) / 256.0f;
@@ -939,9 +988,10 @@ void kernel_stageSplats_perspectivecorrect(
 	int n_touched_tiles = (screen_bounds.z - screen_bounds.x) * (screen_bounds.w - screen_bounds.y);
 	if (n_touched_tiles == 0) return;
 
-	color = applyColorCorrection(color, colorCorrection);
+	if (!model.tsogDC) color = applyColorCorrection(color, colorCorrection);
 
 	uint32_t flags = model.flags[splatIndex];
+	if(target.cameraPreview) flags &= ~(FLAGS_SELECTED | FLAGS_HIGHLIGHTED | FLAGS_HIGHLIGHTED_NEGATIVE);
 
 	{ // HANDLE FLAGS
 
@@ -990,7 +1040,7 @@ void kernel_stageSplats_perspectivecorrect(
 	stuff.VPMT2 = VPMT2;
 	stuff.VPMT4 = VPMT4;
 	stuff.MT3 = vec4(dot(M3, T[0]), dot(M3, T[1]), dot(M3, T[2]), z_view);
-	stuff.color = to32BitColor(color);
+	stuff.color = packStagedColor(color, model.tsogDC != nullptr, flags);
 	stuff.flags = flags;
 
 	staging_bounds[visibleSplatID] = glm::i16vec4(screen_bounds);
@@ -1573,15 +1623,11 @@ __device__ void swap(
 struct FragmentInfo {
     float depth;
     uint32_t color;
+    uint32_t colorFlags = 0;
     __device__ FragmentInfo(): depth(__FLT_MAX__), color(0) {}
-    __device__ FragmentInfo(const float d, const vec4 c) : depth(d), color(to32BitColor(c)) {}
+    __device__ FragmentInfo(float d, vec4 c) : depth(d) { color = packStagedColor(c, true, colorFlags); }
 	__device__ vec4 get_color() {
-		return vec4{
-			(color >>  0) & 0xff,
-			(color >>  8) & 0xff,
-			(color >> 16) & 0xff,
-			(color >> 24) & 0xff,
-		} / 255.0f;
+		return unpackStagedColor(color, colorFlags, 1.0f / 255.0f);
 	}
 };
 __device__ __forceinline__ bool operator<(FragmentInfo& a, FragmentInfo& b) { return a.depth < b.depth; }
@@ -1650,12 +1696,7 @@ void kernel_render_gaussians_perspectivecorrect(
 				if (numerator_rho2 > MAX_CUTTOFF_SQ * denominator) continue; // considering opacity requires log/sqrt -> slower
 				float denominator_rcp = 1.0f / denominator;
 				float G = expf(-0.5f * numerator_rho2 * denominator_rcp);
-				vec4 rgba = vec4{
-					(stageData.color >>  0) & 0xff,
-					(stageData.color >>  8) & 0xff,
-					(stageData.color >> 16) & 0xff,
-					(stageData.color >> 24) & 0xff,
-				} / 255.0f;
+				vec4 rgba = unpackStagedColor(stageData.color, stageData.flags, 1.0f / 255.0f);
 				float alpha = fminf(rgba.w * G, MAX_FRAGMENT_ALPHA);
 				if (alpha < MIN_ALPHA_THRESHOLD) continue;
 				if (args.uniforms.showRing && alpha < 0.1f) alpha += 0.9f;
@@ -1689,7 +1730,7 @@ void kernel_render_gaussians_perspectivecorrect(
 	if (inside) {
 		// blend core
 		vec3 rgb_pixel = vec3(0.0f);
-		float depth_pixel = min_valid_core_depth;
+		float depth_pixel = fminf(oldDepth, min_valid_core_depth);
 		float transmittance_core = 1.0f;
 		bool done = false;
 		#pragma unroll
@@ -1769,6 +1810,11 @@ void kernel_render_gaussians_perspectivecorrect(
 
 
 #include "./render/render_gaussians.cuh"
+#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+#include "./render/gaussian_selector_coverage.cuh"
+#endif
+#include "./render/render_gaussians_coretail.cuh"
+#include "./render/render_gaussians_sortfree.cuh"
 // #include "./render/render_gaussians_subsets.cuh"
 #include "./render/render_gaussians_solid.cuh"
 // #include "./render/render_gaussians_fetchfilter.cuh"

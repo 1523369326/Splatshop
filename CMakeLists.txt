@@ -4,6 +4,12 @@ project(SplatEditor)
 set(CMAKE_CXX_STANDARD 23)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+option(SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR "Enable the GaussianSelector host/UI integration" ON)
+option(SPLATSHOP_BUILD_GAUSSIAN_SELECTOR_TESTS "Build the dependency-free GaussianSelector core tests" OFF)
+option(SPLATSHOP_FETCH_GAUSSIAN_SELECTOR_DEPS "Fetch pinned GaussianSelector dependencies" ON)
+option(SPLATSHOP_BUILD_CAMERA_STUDIO_TESTS "Build Camera Studio tests without a GPU or window" OFF)
+option(SPLATSHOP_BUILD_HYBRID_SCENE_TESTS "Build mixed-scene import and CUDA rendering tests" OFF)
+
 
 # add_subdirectory(./libs/openvr-master)
 
@@ -41,6 +47,38 @@ elseif (UNIX)
 endif (WIN32)
 
 add_executable(${TARGET_NAME} ${SplatEditor_SOURCES})
+include(cmake/camera_studio.cmake)
+include(cmake/tsog.cmake)
+add_library(hybrid_geometry STATIC src/hybrid_scene/GeometryIO.cpp)
+target_include_directories(hybrid_geometry PUBLIC src libs/glm)
+target_sources(${TARGET_NAME} PRIVATE src/hybrid_scene/SceneImport.cpp)
+target_link_libraries(${TARGET_NAME} hybrid_geometry)
+
+if(SPLATSHOP_BUILD_HYBRID_SCENE_TESTS)
+    enable_testing()
+    add_executable(hybrid_geometry_tests tests/hybrid_scene/geometry_io_tests.cpp)
+    target_link_libraries(hybrid_geometry_tests PRIVATE hybrid_geometry)
+    add_test(NAME hybrid_geometry COMMAND hybrid_geometry_tests)
+    add_executable(hybrid_gltf_tests tests/hybrid_scene/gltf_io_tests.cpp
+        src/loader/GLBLoader.cpp include/ImageLoader.cpp)
+    target_include_directories(hybrid_gltf_tests PRIVATE src include libs libs/glm)
+    add_test(NAME hybrid_gltf COMMAND hybrid_gltf_tests)
+    add_subdirectory(tests/hybrid_render)
+    add_subdirectory(tests/tsog)
+endif()
+
+if(MSVC)
+	target_compile_options(${TARGET_NAME} PRIVATE /utf-8)
+endif()
+
+if(SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR OR SPLATSHOP_BUILD_GAUSSIAN_SELECTOR_TESTS)
+	include(cmake/gaussian_selector.cmake)
+endif()
+
+if(SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR)
+	target_link_libraries(${TARGET_NAME} gaussian_selector_core)
+	target_compile_definitions(${TARGET_NAME} PRIVATE SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR=1)
+endif()
 
 if (WIN32)
 	# set workdir to ../$(SolutionDir), so that .cu files can be monitored/reloaded/compiled
@@ -67,9 +105,9 @@ target_include_directories(${TARGET_NAME} PRIVATE ./libs)
 # I give up, let's just include OpenVR like this.
 target_include_directories(${TARGET_NAME} PRIVATE ./libs/openvr/headers)
 if (WIN32)
-	target_link_libraries(${TARGET_NAME} ../libs/openvr/lib/win64/openvr_api)
+	target_link_libraries(${TARGET_NAME} ${CMAKE_CURRENT_SOURCE_DIR}/libs/openvr/lib/win64/openvr_api.lib)
 	add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
-		COMMAND ${CMAKE_COMMAND} -E copy "$(SolutionDir)../libs/openvr/bin/win64/openvr_api.dll" "$(OutDir)"
+		COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/libs/openvr/bin/win64/openvr_api.dll" "$<TARGET_FILE_DIR:${TARGET_NAME}>"
 		COMMENT "POST BUILD: copying openvr folder")
 else()
 	add_compile_definitions(NO_OPENVR)

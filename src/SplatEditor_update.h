@@ -123,6 +123,7 @@ void SplatEditor::update(){
 	cuMemsetD32Async(cptr_state + offsetof(DeviceState, numSplatsInLargestTile), 0, 1, mainstream);
 	cuMemsetD32Async(cptr_state + offsetof(DeviceState, dbg.numAccepted), 0, 1, mainstream);
 	cuMemsetD32Async(cptr_state + offsetof(DeviceState, dbg.numRejected), 0, 1, mainstream);
+	cuMemsetD8Async(cptr_state + offsetof(DeviceState, measurementProfile), 0, sizeof(MeasurementDepthProfile), mainstream);
 	cuMemsetD32Async(cptr_numLines, 0, 1, mainstream);
 
 	if(tempSplats)
@@ -163,7 +164,7 @@ void SplatEditor::update(){
 		if(numToUpload > 0){
 			CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)pd.position   + 12llu * numUploaded, points->position->ptr + 12llu * numUploaded , 12llu * numToUpload, mainstream));
 			CURuntime::check(cuMemcpyHtoDAsync((CUdeviceptr)pd.color      +  4llu * numUploaded, points->color->ptr    +  4llu * numUploaded ,  4llu * numToUpload, mainstream));
-			CURuntime::check(cuMemsetD32Async((CUdeviceptr)pd.flags + numUploaded, 0, numToUpload, mainstream));
+			CURuntime::check(cuMemsetD32Async((CUdeviceptr)pd.flags + sizeof(*pd.flags) * numUploaded, 0, numToUpload, mainstream));
 
 			pd.count += numToUpload;
 			pd.numUploaded += numToUpload;
@@ -311,6 +312,13 @@ void SplatEditor::update(){
 
 	scene.updateTransformations();
 
+	// The context barrier at update entry retires all readers of the previous
+	// frame. Apply playback and GUI seeks here, before draw waits for the new
+	// sample and fans out to the independent per-view CUDA streams.
+	scene.forEach<TsogSceneNode>([](TsogSceneNode* node) {
+		node->update(GLRenderer::timeSinceLastFrame);
+	});
+	cameraStudio->update(float(GLRenderer::timeSinceLastFrame));
 	inputHandling();
 
 	scene.updateTransformations();

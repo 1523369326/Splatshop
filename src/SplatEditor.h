@@ -27,6 +27,7 @@
 
 #include "common.h"
 #include "AssetLibrary.h"
+#include "camera_studio/CameraStudio.h"
 
 #include "loader/GSPlyLoader.h"
 #include "loader/SplatsyFilesLoader.h"
@@ -46,6 +47,9 @@
 
 struct Action;
 struct InputAction;
+#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+class GaussianSelectorRuntime;
+#endif
 
 using glm::transpose;
 using glm::vec2;
@@ -67,6 +71,11 @@ struct _DrawSphereArgs{
 	vec3 pos   = {0.0f, 0.0f, 0.0f};
 	vec3 scale = {1.0f, 1.0f, 1.0f};
 	vec4 color = {0.0f, 1.0f, 0.0f, 1.0f};
+};
+
+struct TwoPointMeasurement{
+	vec3 start;
+	vec3 end;
 };
 
 struct CudaGlMappings{
@@ -128,6 +137,9 @@ struct SplatEditor{
 
 	vector<shared_ptr<Action>> history;
 	int history_offset = 0;
+	#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+	shared_ptr<GaussianSelectorRuntime> gaussianSelector;
+	#endif
 	
 	vector<GuiVrPage> vrPages = {
 		{
@@ -174,6 +186,7 @@ struct SplatEditor{
 	vector<TriangleQueueItem> triangleQueue;
 
 	AssetLibrary assetLibrary;
+	std::unique_ptr<CameraStudio> cameraStudio;
 
 	// This is prepared at the start of the frame and provides most properties for CUDA kernels
 	CommonLaunchArgs launchArgs;
@@ -208,11 +221,23 @@ struct SplatEditor{
 		bool enableSplatCulling          = false;
 		bool disableFrustumCulling       = false;
 		bool cullSmallSplats             = true;
+		int coreTailK                    = 16;
+		float coreTailCoreAlphaThreshold = 0.05f;
+		float coreTailCoreOpacity         = 1.0f;
 		bool requestDebugDump            = false;
 		bool enableOverlapped            = true;
 		int splatRenderer                = SPLATRENDERER_3DGS;
 		int intersectionMode             = INTERSECTION_APPROXIMATE;
 		int brushColorMode               = BRUSHCOLORMODE_NORMAL;
+		int measurementDepthMode         = 0;
+		float measurementTransmittanceThreshold = 0.5f;
+		// Enables the RaDe-GS ray-plane geometry pass (RGB / expected depth / normal).
+		bool enableRaDeGeometry          = false;
+		bool showRaDeGeometryPanel       = false;
+		float measurementPdfBandwidthBins = 2.0f;
+		bool measurementProfilePixelLocked = false;
+		int measurementProfilePixelX = 0;
+		int measurementProfilePixelY = 0;
 
 		Brush brush;
 		RectSelect rectselect;
@@ -228,6 +253,7 @@ struct SplatEditor{
 		bool renderWarpwise = false;
 
 		bool showDevStuff = false;
+		bool showDevFeatures = false;
 		bool showEditing = true;
 		bool showKernelInfos = false;
 		bool showMemoryInfos = false;
@@ -244,6 +270,8 @@ struct SplatEditor{
 		bool renderSoA = false;
 		bool renderBandwidth = false;
 		bool renderFragIntersections = false;
+		bool multiView = false;
+		int multiViewPipeline = 0; // 0: shared submission, 1: four independent submissions
 
 	} settings;
 
@@ -256,6 +284,8 @@ struct SplatEditor{
 
 		shared_ptr<InputAction> currentAction = nullptr;
 	} state;
+
+	vector<TwoPointMeasurement> measurements;
 
 	struct {
 		bool menu_intersects = false;
@@ -308,6 +338,7 @@ struct SplatEditor{
 	bool merge(shared_ptr<SceneNode> snsource, shared_ptr<SceneNode> sntarget); 
 	void applyTransformation(GaussianData& model, mat4 transformation, bool onlySelected = false);
 	void apply(GaussianData& model, ColorCorrection value);
+	void touchGaussianContent(GaussianData& model, bool indicesChanged = false);
 	// void setSelected(GaussianData& model);
 	void setSelectedNode(SceneNode* node);
 	void transformAllSelected(mat4 transform);
@@ -381,9 +412,13 @@ struct SplatEditor{
 	void makeStats();
 	void makeTODOs();
 	void makeToolbar();
+	void makeCoreTailControls();
+	void makeRaDeGeometryControls();
+	void makeMeasurementOverlay();
 	// void makeGuiVr();
 	void makeEditingGUI();
 	void makeDevGUI();
+	void makeDevFeaturesGUI();
 	void makeDebugInfo();
 	void makeAssetGUI();
 	void makeColorCorrectionGui();
@@ -397,7 +432,7 @@ struct SplatEditor{
 	void update();
 	void render();
 	// void draw(Scene* scene, View view, RenderTarget& target);
-	void draw(Scene* scene, vector<RenderTarget> targets);
+	void draw(Scene* scene, vector<RenderTarget>& targets);
 	void postRenderStuff();
 
 };

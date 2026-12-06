@@ -1,3 +1,4 @@
+#include "tsog/TsogSceneNode.h"
 #include "gui/ImguiPage.h"
 #include "gui/guivr.h"
 
@@ -8,8 +9,7 @@ struct ConcurrentTarget{
 
 	CUevent cu_tilesComputed;
 
-	shared_ptr<CudaVirtualMemory> virt_fb_depth;
-	shared_ptr<CudaVirtualMemory> virt_fb_color;
+	shared_ptr<CudaVirtualMemory> virt_measurementDepth;
 
 	CUdeviceptr cptr_numVisibleSplats;
 	CUdeviceptr cptr_numFragments;
@@ -23,6 +23,9 @@ struct ConcurrentTarget{
 	shared_ptr<CudaVirtualMemory> virt_bounds;
 	shared_ptr<CudaVirtualMemory> virt_ordering_splatdepth;
 	shared_ptr<CudaVirtualMemory> virt_stagedata;
+	// Sort-free path: an unsorted linked list of fragment indices per tile.
+	shared_ptr<CudaVirtualMemory> virt_sortfree_tileHeads;
+	shared_ptr<CudaVirtualMemory> virt_sortfree_tileNext;
 
 	uint32_t numVisibleSplats;
 	uint32_t numFragments;
@@ -177,7 +180,7 @@ void drawsplats_perspectiveCorrect_concurrent(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -186,7 +189,7 @@ void drawsplats_perspectiveCorrect_concurrent(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -337,7 +340,7 @@ void drawsplats_perspectiveCorrect_concurrent(
 }
 
 void drawsplats_3dgs_concurrent(
-	Scene* scene, 
+	Scene* scene,
 	vector<ConcurrentTarget> targets
 ){
 
@@ -361,7 +364,34 @@ void drawsplats_3dgs_concurrent(
 		cuEventRecord(event_start, targets[0].mainstream);
 	}
 
-	// staging of splats needs a lot of memory, 
+	const bool sharedMultiView = settings.multiView &&
+		settings.multiViewPipeline == 0 && targets.size() == 4;
+	#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+	bool selectorTargetPrepared = false;
+	#endif
+
+	// The Gaussian input is already SoA. Build the camera-independent Cov3D
+	// once, then let the four projection stages reuse it.
+	if(sharedMultiView){
+		forEachRenderableSplat(*scene, [&](SNSplats* node){
+			if(!node->visible || node->dmng.data.count == 0) return;
+			node->dmng.vm_cov3d->commit(
+				sizeof(Cov3DElements) * uint64_t(node->dmng.data.count), true);
+			node->dmng.data.cov3d =
+				(Cov3DElements*)node->dmng.vm_cov3d->cptr;
+			editor->prog_gaussians_rendering->launch(
+				"kernel_buildCov3D", {&node->dmng.data},
+				node->dmng.data.count, targets[0].mainstream);
+		});
+		cuStreamSynchronize(targets[0].mainstream);
+	}
+
+	for(auto& target : targets){
+		if(!sharedMultiView) continue;
+		target.target.usePrecomputedCov3D = true;
+	}
+
+	// staging of splats needs a lot of memory,
 	// so we still do this part sequentially, one target after the other
 	for(auto& target : targets){
 
@@ -370,7 +400,7 @@ void drawsplats_3dgs_concurrent(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -378,8 +408,15 @@ void drawsplats_3dgs_concurrent(
 		target.virt_depth->commit(sizeof(float) * numPotentiallyVisibleSplats);
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
+		#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+		if(!target.target.cameraPreview && !selectorTargetPrepared && editor->gaussianSelector &&
+			editor->gaussianSelector->prepareStandardTarget(target.target, numPotentiallyVisibleSplats)) {
+			editor->gaussianSelector->captureOpaqueDepth(target.target, target.mainstream);
+			selectorTargetPrepared = true;
+		}
+		#endif
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -387,6 +424,10 @@ void drawsplats_3dgs_concurrent(
 
 			mat4 world = scene->world->transform;
 			GaussianData data = node->dmng.data;
+			#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+			if(!target.target.cameraPreview && editor->gaussianSelector)
+				editor->gaussianSelector->configureGaussianData(node, data);
+			#endif
 
 			ColorCorrection colorCorrection;
 			if(node->selected){
@@ -398,7 +439,7 @@ void drawsplats_3dgs_concurrent(
 				&editor->launchArgs,
 				&target, 
 				&colorCorrection, 
-				&node->dmng.data, 
+				&data,
 				// out
 				&target.cptr_numVisibleSplats,
 				&target.cptr_numFragments, 
@@ -409,8 +450,12 @@ void drawsplats_3dgs_concurrent(
 			};
 			editor->prog_gaussians_rendering->launch("kernel_stageSplats", args, data.count, target.mainstream);
 		});
+		if(sharedMultiView && !target.target.isRight){
+			// Perspective owns the single SH-to-RGB resolve used by all views.
+			cuStreamSynchronize(target.mainstream);
+		}
 
-		
+
 
 	}
 	// cuCtxSynchronize();
@@ -434,7 +479,6 @@ void drawsplats_3dgs_concurrent(
 
 		target.numFragments = numFragments;
 		target.numVisibleSplats = numVisibleSplats;
-
 		{
 			string label = "numSplats";
 			string value = format(getSaneLocale(), "{:L}", numVisibleSplats);
@@ -523,9 +567,17 @@ void drawsplats_3dgs_concurrent(
 		cuStreamWaitEvent(target.mainstream, target.cu_tilesComputed, 0);
 		cuStreamWaitEvent(target.sidestream, target.cu_tilesComputed, 0);
 
-		if(editor->settings.requestDebugDump){ 
+		if(editor->settings.requestDebugDump){
 			dump_tile(target, numTiles);
 		}
+		#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+		if(!target.target.cameraPreview && target.target.selectorStageRows && editor->gaussianSelector) {
+			if(target.numFragments > 0) editor->gaussianSelector->launchCoverage(target.target, target.cptr_tiles,
+				target.virt_tileIDs->cptr, target.virt_indices->cptr, target.virt_stagedata->cptr,
+				numTiles, target.numFragments, target.sidestream);
+			else editor->gaussianSelector->finishEmptyCoverage(target.sidestream);
+		}
+		#endif
 
 		if(target.numFragments > 0){
 
@@ -539,6 +591,9 @@ void drawsplats_3dgs_concurrent(
 			if(settings.rendermode == RENDERMODE_HEATMAP){
 				pointsInTileThreshold = 1'000'000;
 				editor->prog_gaussians_rendering->launch("kernel_render_heatmap", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
+			}else if(settings.rendermode == RENDERMODE_CORETAIL){
+				pointsInTileThreshold = 1'000'000;
+				editor->prog_gaussians_rendering->launch("kernel_render_gaussians_coretail", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
 			}else if(settings.showSolid){
 				pointsInTileThreshold = 1'000'000;
 				editor->prog_gaussians_rendering->launch("kernel_render_gaussians_solid", args_rendering, {.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
@@ -575,6 +630,173 @@ void drawsplats_3dgs_concurrent(
 	
 }
 
+void drawsplats_3dgs_concurrent_sortfree(
+	Scene* scene,
+	vector<ConcurrentTarget> targets
+){
+	// Sort-free rendering reuses the regular projection/SH baking stage, then
+	// skips both depth sorting and tile-ID sorting.  Instead it creates an
+	// atomic linked list of the already-unsorted fragments for each tile.
+	if(targets.empty()) return;
+
+	auto editor = SplatEditor::instance;
+
+	static CUevent event_start = 0;
+	static CUevent event_end = 0;
+	static bool initialized = false;
+	if(!initialized){
+		cuEventCreate(&event_start, CU_EVENT_DEFAULT);
+		cuEventCreate(&event_end, CU_EVENT_DEFAULT);
+		initialized = true;
+	}
+
+	double t_start = 0.0;
+	if(Runtime::measureTimings){
+		cuCtxSynchronize();
+		t_start = now();
+		cuEventRecord(event_start, targets[0].mainstream);
+	}
+
+	// Projection, SH -> RGB, opacity -> alpha, and fragment coverage are all
+	// performed by the existing staging kernel.  Its identity ordering output
+	// is deliberately ignored by this path.
+	for(auto& target : targets){
+		cuMemsetD32Async(target.cptr_numVisibleSplats, 0, 1, target.mainstream);
+		cuMemsetD32Async(target.cptr_numFragments, 0, 1, target.mainstream);
+
+		uint32_t numPotentiallyVisibleSplats = 0;
+		forEachRenderableSplat(*scene, [&](SNSplats* node){
+			if(!node->visible) return;
+			numPotentiallyVisibleSplats += node->dmng.data.count;
+		});
+
+		target.virt_stagedata->commit(sizeof(StageData) * numPotentiallyVisibleSplats);
+		target.virt_depth->commit(sizeof(float) * numPotentiallyVisibleSplats);
+		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
+		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
+
+		forEachRenderableSplat(*scene, [&](SNSplats* node){
+			if(!node->visible || node->dmng.data.count == 0) return;
+
+			node->dmng.data.transform = node->transform_global;
+			GaussianData data = node->dmng.data;
+			ColorCorrection colorCorrection;
+			if(node->selected) colorCorrection = editor->settings.colorCorrection;
+
+			void* args[] = {
+				&editor->launchArgs,
+				&target,
+				&colorCorrection,
+				&node->dmng.data,
+				&target.cptr_numVisibleSplats,
+				&target.cptr_numFragments,
+				&target.virt_numTilefragments_splatwise->cptr,
+				&target.virt_depth->cptr,
+				&target.virt_stagedata->cptr,
+				&target.virt_ordering_splatdepth->cptr,
+			};
+			editor->prog_gaussians_rendering->launch("kernel_stageSplats", args, data.count, target.mainstream);
+		});
+	}
+
+	// Resolve the compact staged count before allocating the fragment arrays.
+	for(auto& target : targets){
+		uint32_t numVisibleSplats = 0;
+		uint32_t numFragments = 0;
+		CURuntime::check(cuMemcpyDtoHAsync(&numVisibleSplats, target.cptr_numVisibleSplats, 4, target.mainstream));
+		CURuntime::check(cuMemcpyDtoHAsync(&numFragments, target.cptr_numFragments, 4, target.mainstream));
+		cuStreamSynchronize(target.mainstream);
+		cuStreamSynchronize(target.sidestream);
+
+		target.numVisibleSplats = numVisibleSplats;
+		target.numFragments = numFragments;
+		Runtime::numVisibleSplats += numVisibleSplats;
+		Runtime::numVisibleFragments += numFragments;
+		Runtime::debugValueList.push_back({"numSplats", format(getSaneLocale(), "{:L}", numVisibleSplats)});
+		Runtime::debugValueList.push_back({"numFragments", format(getSaneLocale(), "{:L}", numFragments)});
+	}
+
+	for(auto target : targets){
+		int width = target.target.width;
+		int height = target.target.height;
+		uint32_t numTiles = uint32_t((width + TILE_SIZE_3DGS - 1) / TILE_SIZE_3DGS) *
+			uint32_t((height + TILE_SIZE_3DGS - 1) / TILE_SIZE_3DGS);
+
+		target.virt_tileIDs->commit(sizeof(uint32_t) * target.numFragments);
+		target.virt_indices->commit(sizeof(uint32_t) * target.numFragments);
+		target.virt_sortfree_tileHeads->commit(sizeof(uint32_t) * numTiles);
+		if(target.numFragments > 0){
+			target.virt_sortfree_tileNext->commit(sizeof(uint32_t) * target.numFragments);
+		}
+
+		// Prefix sums provide write offsets only; they do not impose an order on
+		// the splats and therefore do not violate the sort-free path.
+		GPUPrefixSumsCS::dispatch(target.numVisibleSplats,
+			target.virt_numTilefragments_splatwise->cptr, target.mainstream);
+
+		if(target.numVisibleSplats > 0){
+			void* argsCreate[] = {
+				&editor->launchArgs,
+				&target,
+				&target.numVisibleSplats,
+				&target.virt_stagedata->cptr,
+				&target.virt_numTilefragments_splatwise->cptr,
+				&target.virt_tileIDs->cptr,
+				&target.virt_indices->cptr,
+			};
+			editor->prog_gaussians_rendering->launch(
+				"kernel_createTilefragmentArray_sortfree", argsCreate,
+				target.numVisibleSplats, target.mainstream);
+		}
+
+		cuMemsetD32Async(target.virt_sortfree_tileHeads->cptr,
+			SORTFREE_INVALID_FRAGMENT, numTiles, target.mainstream);
+		if(target.numFragments > 0){
+			void* argsBuild[] = {
+				&target.virt_tileIDs->cptr,
+				&target.virt_indices->cptr,
+				&target.numFragments,
+				&numTiles,
+				&target.virt_sortfree_tileHeads->cptr,
+				&target.virt_sortfree_tileNext->cptr,
+			};
+			editor->prog_gaussians_rendering->launch(
+				"kernel_build_sortfree_tile_lists", argsBuild,
+				target.numFragments, target.mainstream);
+
+			cuEventRecord(target.cu_tilesComputed, target.mainstream);
+			cuStreamWaitEvent(target.sidestream, target.cu_tilesComputed, 0);
+
+			void* argsRender[] = {
+				&editor->launchArgs,
+				&target.target,
+				&target.virt_sortfree_tileHeads->cptr,
+				&target.virt_sortfree_tileNext->cptr,
+				&target.virt_indices->cptr,
+				&target.virt_stagedata->cptr,
+				&target.numVisibleSplats,
+			};
+			editor->prog_gaussians_rendering->launch(
+				"kernel_render_gaussians_sortfree", argsRender,
+				{.gridsize = numTiles, .blocksize = 256, .stream = target.sidestream});
+		}
+	}
+
+	for(auto target : targets){
+		cuStreamSynchronize(target.mainstream);
+		cuStreamSynchronize(target.sidestream);
+	}
+
+	if(Runtime::measureTimings){
+		cuEventRecord(event_end, 0);
+		cuCtxSynchronize();
+		float duration = 0.0f;
+		cuEventElapsedTime(&duration, event_start, event_end);
+		Runtime::timings.add("[draw splats (host)]", (now() - t_start) * 1000.0f);
+		Runtime::timings.add("[draw splats (device)]", duration);
+	}
+}
+
 void drawsplats_3dgs_concurrent_bandwidth(
 	Scene* scene, 
 	vector<ConcurrentTarget> targets
@@ -598,7 +820,7 @@ void drawsplats_3dgs_concurrent_bandwidth(
 	if(!initialized){
 		cuEventCreate(&event_start, CU_EVENT_DEFAULT);
 		cuEventCreate(&event_end, CU_EVENT_DEFAULT);
-		prog_render_bandwidth = new CudaModularProgram({"./src/gaussians_rendering_bandwidth.cu"});
+		prog_render_bandwidth = compileEditorCudaProgram("./src/gaussians_rendering_bandwidth.cu");
 		
 		// up to 50 floats for 30M splats
 		virt_fluff_in->commit(30'000'000ll * 50ll * 4ll);
@@ -623,7 +845,7 @@ void drawsplats_3dgs_concurrent_bandwidth(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -632,7 +854,7 @@ void drawsplats_3dgs_concurrent_bandwidth(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -849,7 +1071,7 @@ void drawsplats_3dgs_concurrent_fragintersections(
 	if(!initialized){
 		cuEventCreate(&event_start, CU_EVENT_DEFAULT);
 		cuEventCreate(&event_end, CU_EVENT_DEFAULT);
-		prog_render_fragintersections = new CudaModularProgram({"./src/gaussians_rendering_fragintersection_3dgs.cu"});
+		prog_render_fragintersections = compileEditorCudaProgram("./src/gaussians_rendering_fragintersection_3dgs.cu");
 
 		initialized = true;
 	}
@@ -869,7 +1091,7 @@ void drawsplats_3dgs_concurrent_fragintersections(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -878,7 +1100,7 @@ void drawsplats_3dgs_concurrent_fragintersections(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -1105,7 +1327,7 @@ void drawsplats_3dgs_concurrent_soa(
 		cuEventCreate(&event_start, CU_EVENT_DEFAULT);
 		cuEventCreate(&event_end, CU_EVENT_DEFAULT);
 
-		prog_render_soa = new CudaModularProgram({"./src/gaussians_rendering_soa.cu"});
+		prog_render_soa = compileEditorCudaProgram("./src/gaussians_rendering_soa.cu");
 		initialized = true;
 	}
 
@@ -1124,7 +1346,7 @@ void drawsplats_3dgs_concurrent_soa(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -1141,7 +1363,7 @@ void drawsplats_3dgs_concurrent_soa(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -1350,29 +1572,28 @@ void drawsplats_3dgs_concurrent_soa(
 }
 
 
-void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
+void SplatEditor::draw(Scene* scene, vector<RenderTarget>& targets){
 
 	cuCtxSynchronize();
 
 	// Stuff that only needs to be done once for all targets
-	vector<SNPoints*> nodes;
-	scene->process<SNPoints>([&](SNPoints* node){
-		if(!node->visible) return;
-		nodes.push_back(node);
+	vector<PointData> pointLayers;
+	scene->forEach<SNPoints>([&](SNPoints* node) {
+		if (!node->visible || node->manager.data.count == 0) return;
+		PointData data = node->manager.data;
+		data.transform = node->transform_global;
+		pointLayers.push_back(data);
 	});
 
+	// Keep queued editor overlays separate from scene submissions. Independent
+	// viewports and Camera Studio can call draw() several times in one frame.
+	auto meshes = triangleQueue;
 	scene->forEach<SNTriangles>([&](SNTriangles* node) {
-		if (!node->visible) return;
-
-		node->data.transform = node->transform_global;
-
-		Runtime::numRenderedTriangles += node->data.count;
-
-		TriangleQueueItem item;
-		item.geometry = node->data;
-		item.material = node->material;
-
-		triangleQueue.push_back(item);
+		if (!node->visible || node->data.count == 0) return;
+		TriangleData data = node->data;
+		data.transform = node->transform_global;
+		meshes.push_back({data, node->material});
+		Runtime::numRenderedTriangles += data.count;
 	});
 
 	// Cache concurrency stuff that needs to be dedicated to each target.
@@ -1395,8 +1616,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 		concurrent.mainstream = mainstream;
 		concurrent.sidestream = sidestream;
 		concurrent.cu_tilesComputed = cu_tilesComputed;
-		concurrent.virt_fb_depth = CURuntime::allocVirtual("fb_depth");
-		concurrent.virt_fb_color = CURuntime::allocVirtual("fb_color");
+		concurrent.virt_measurementDepth = CURuntime::allocVirtual("measurement_depth");
 
 		concurrent.cptr_numVisibleSplats           = CURuntime::alloc("numVisibleSplats", 8);
 		concurrent.cptr_numFragments               = CURuntime::alloc("numFragments", 8);
@@ -1410,6 +1630,8 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 		concurrent.virt_ordering_splatdepth                = CURuntime::allocVirtual("sm1_ordering_splatdepth ");
 		concurrent.virt_numTilefragments_splatwise         = CURuntime::allocVirtual("sm1_numTilefragments_splatwise");
 		concurrent.virt_numTilefragments_splatwise_ordered = CURuntime::allocVirtual("sm1_numTilefragments_splatwise_ordered");
+		concurrent.virt_sortfree_tileHeads                = CURuntime::allocVirtual("sortfree_tile_heads");
+		concurrent.virt_sortfree_tileNext                 = CURuntime::allocVirtual("sortfree_tile_next");
 
 		cache.push_back(concurrent);
 	}
@@ -1419,6 +1641,8 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 	for(int i = 0; i < targets.size(); i++){
 
 		ConcurrentTarget concurrent = cache[i];
+		concurrent.virt_measurementDepth->commit(targets[i].width * targets[i].height * sizeof(float));
+		targets[i].measurementDepth = (float*)concurrent.virt_measurementDepth->cptr;
 		concurrent.target = targets[i];
 
 		concurrentTargets.push_back(concurrent);
@@ -1441,70 +1665,22 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 		CUstream sidestream = concurrent.sidestream;
 
 		prog_gaussians_rendering->launch("kernel_clearFramebuffer", {&launchArgs, &target}, target.width * target.height, mainstream);
+		cuMemsetD32Async((CUdeviceptr)target.measurementDepth, 0x7f800000, target.width * target.height, mainstream);
 
-		if(nodes.size() > 0)
-		{ // RENDER POINTS - HQ
-
-			shared_ptr<CudaVirtualMemory> virt_fb_depth = concurrent.virt_fb_depth;
-			shared_ptr<CudaVirtualMemory> virt_fb_color = concurrent.virt_fb_color;
-
-			virt_fb_depth->commit(target.width * target.height * 4);
-			virt_fb_color->commit(target.width * target.height * 16);
-
-			uint32_t INF = 0x7f800000;
-			cuMemsetD32Async(virt_fb_depth->cptr, INF, target.width * target.height, mainstream);
-			cuMemsetD32Async(virt_fb_color->cptr, 0, 4 * target.width * target.height, mainstream);
-
-			float pointSize = 0.5f;
-
-			// depthmap
-			for(SNPoints* node : nodes){
-				prog_points->launch("kernel_hqs_depth", {&launchArgs, &node->manager.data, &target, &virt_fb_depth->cptr, &virt_fb_color->cptr, &pointSize}, node->manager.data.count, mainstream);
-			}
-
-			// colors
-			for(SNPoints* node : nodes){
-				prog_points->launch("kernel_hqs_color", {&launchArgs, &node->manager.data, &target, &virt_fb_depth->cptr, &virt_fb_color->cptr, &pointSize}, node->manager.data.count, mainstream);
-			}
-
-			// normalize and transfer to target.framebuffer
-			uint32_t numPixels = target.width * target.height;
-			prog_points->launch("kernel_hqs_normalize", {&launchArgs, &target, &virt_fb_depth->cptr, &virt_fb_color->cptr}, numPixels, mainstream);
+		for (auto& points : pointLayers) {
+			prog_points->launch("kernel_drawPoints", {&points, &target}, points.count, mainstream);
 		}
 
-		{ // RENDER TRIANGLES
-			
-			if (triangleQueue.size() > 0)
-			{
-				static CUdeviceptr cptr_queue_geometry = 0;
-				static CUdeviceptr cptr_queue_material = 0;
-
-				if (cptr_queue_geometry == 0) {
-					cptr_queue_geometry = CURuntime::alloc("queue_geometry", 100'000 * sizeof(TriangleData));
-					cptr_queue_material = CURuntime::alloc("queue_material", 100'000 * sizeof(TriangleMaterial));
-				}
-
-				vector<TriangleData> queue_data;
-				vector<TriangleMaterial> queue_material;
-				for (auto item : triangleQueue) {
-					queue_data.push_back(item.geometry);
-					queue_material.push_back(item.material);
-				}
-
-				cuMemcpyHtoDAsync(cptr_queue_geometry, queue_data.data(), queue_data.size() * sizeof(TriangleData), mainstream);
-				cuMemcpyHtoDAsync(cptr_queue_material, queue_material.data(), queue_material.size() * sizeof(TriangleMaterial), mainstream);
-
-				TriangleModelQueue queue;
-				queue.count = queue_data.size();
-				queue.geometries = (TriangleData*)cptr_queue_geometry;
-				queue.materials = (TriangleMaterial*)cptr_queue_material;
-
-				OptionalLaunchSettings settings = { 0 };
-				settings.blocksize = 64;
-				settings.stream = mainstream;
-				prog_triangles->launchCooperative("kernel_drawTriangleQueue", { &launchArgs, &queue, &target }, settings);
-			}
-		}
+		auto drawMesh = [&](TriangleData& geometry, TriangleMaterial& material) {
+			if (geometry.count == 0) return;
+			// Split large projected faces among several blocks on small meshes.
+			// Dense meshes already provide enough triangles to occupy the GPU.
+			uint32_t blocksPerTriangle = std::clamp(1024u / geometry.count, 1u, 64u);
+			prog_triangles->launch("kernel_drawTriangles",
+				{&geometry, &material, &target, &blocksPerTriangle},
+				{.gridsize = geometry.count * blocksPerTriangle, .blocksize = 64, .stream = mainstream});
+		};
+		for (auto& mesh : meshes) drawMesh(mesh.geometry, mesh.material);
 
 		if(ovr->isActive())
 		{
@@ -1523,7 +1699,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 				imn_assets->mesh->material.texture.width = imn_assets->page->width;
 				imn_assets->mesh->material.texture.height = imn_assets->page->height;
 				imn_assets->mesh->material.mode = MATERIAL_MODE_TEXTURED;
-				prog_triangles->launchCooperative("kernel_drawTriangles", {&launchArgs, &imn_assets->mesh->data, &imn_assets->mesh->material, &target}, {.stream = mainstream});
+				drawMesh(imn_assets->mesh->data, imn_assets->mesh->material);
 
 				Runtime::numRenderedTriangles += imn_assets->mesh->data.count;
 			}
@@ -1536,7 +1712,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 				imn_brushes->mesh->material.texture.width = imn_brushes->page->width;
 				imn_brushes->mesh->material.texture.height = imn_brushes->page->height;
 				imn_brushes->mesh->material.mode = MATERIAL_MODE_TEXTURED;
-				prog_triangles->launchCooperative("kernel_drawTriangles", {&launchArgs, &imn_brushes->mesh->data, &imn_brushes->mesh->material, &target}, {.stream = mainstream});
+				drawMesh(imn_brushes->mesh->data, imn_brushes->mesh->material);
 
 				Runtime::numRenderedTriangles += imn_brushes->mesh->data.count;
 			}
@@ -1551,7 +1727,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 				node->mesh->material.texture.width = node->page->width;
 				node->mesh->material.texture.height = node->page->height;
 				node->mesh->material.mode = MATERIAL_MODE_TEXTURED;
-				prog_triangles->launchCooperative("kernel_drawTriangles", {&launchArgs, &node->mesh->data, &node->mesh->material, &target}, {.stream = mainstream});
+				drawMesh(node->mesh->data, node->mesh->material);
 
 				Runtime::numRenderedTriangles += node->mesh->data.count;
 			}
@@ -1566,7 +1742,7 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 				node->mesh->material.texture.width = node->page->width;
 				node->mesh->material.texture.height = node->page->height;
 				node->mesh->material.mode = MATERIAL_MODE_TEXTURED;
-				prog_triangles->launchCooperative("kernel_drawTriangles", {&launchArgs, &node->mesh->data, &node->mesh->material, &target}, {.stream = mainstream});
+				drawMesh(node->mesh->data, node->mesh->material);
 
 				Runtime::numRenderedTriangles += node->mesh->data.count;
 			}
@@ -1611,12 +1787,26 @@ void SplatEditor::draw(Scene* scene, vector<RenderTarget> targets){
 
 	cuCtxSynchronize();
 
-	if(settings.splatRenderer == SPLATRENDERER_3DGS){
+	// The RaDe-GS payload is produced and consumed by the standard staged 3DGS
+	// renderer. It intentionally bypasses optional renderers with incompatible
+	// StageData layouts.
+	if(settings.enableRaDeGeometry){
+		drawsplats_3dgs_concurrent(scene, concurrentTargets);
+
+	}else if(settings.splatRenderer == SPLATRENDERER_SORT_FREE){
+		// The sort-free renderer deliberately bypasses every GPUSorting stage.
+		// It reuses projection/staging, then builds an unsorted per-tile linked
+		// list and accumulates the fixed depth-weighted color in the rasterizer.
+		drawsplats_3dgs_concurrent_sortfree(scene, concurrentTargets);
+
+	}else if(settings.splatRenderer == SPLATRENDERER_3DGS){
 
 		// if(settings.intersectionMode && INTERSECTION_3DGS || settings.intersectionMode ==INTERSECTION_TIGHTBB){
 		// 	drawsplats_3dgs_concurrent_fragintersections(scene, concurrentTargets);
 		// }else 
-		if(settings.renderSoA){
+		if(settings.rendermode == RENDERMODE_CORETAIL){
+			drawsplats_3dgs_concurrent(scene, concurrentTargets);
+		}else if(settings.renderSoA && settings.measurementDepthMode != 3){
 			drawsplats_3dgs_concurrent_soa(scene, concurrentTargets);
 		}else if(settings.renderBandwidth){
 			drawsplats_3dgs_concurrent_bandwidth(scene, concurrentTargets);

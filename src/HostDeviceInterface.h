@@ -45,6 +45,8 @@ constexpr int RENDERMODE_DEPTH = 1;
 constexpr int RENDERMODE_TILES = 2;
 constexpr int RENDERMODE_HEATMAP = 3;
 constexpr int RENDERMODE_PRIMITIVES = 4;
+constexpr int RENDERMODE_CORETAIL = 5;
+constexpr int RENDERMODE_NORMAL = 6;
 constexpr int RENDERMODE_COLOR_ASYNCMEM = 100;
 
 constexpr int INTERSECTION_APPROXIMATE = 0;
@@ -56,6 +58,15 @@ constexpr int BRUSHCOLORMODE_HUE_SATURATION = 1;
 
 constexpr int SPLATRENDERER_3DGS = 0;
 constexpr int SPLATRENDERER_PERSPECTIVE_CORRECT = 1;
+// Sort-free weighted-sum rasterization.  The path intentionally avoids all
+// depth/fragment sorting and uses these fixed, camera-depth weight constants.
+constexpr int SPLATRENDERER_SORT_FREE = 2;
+constexpr float SORTFREE_DEPTH_WEIGHT_SIGMA = 0.02f;
+constexpr float SORTFREE_DEPTH_WEIGHT_BETA = 1.0f;
+constexpr uint32_t SORTFREE_INVALID_FRAGMENT = 0xffffffffu;
+
+constexpr int PROJECTION_PERSPECTIVE = 0;
+constexpr int PROJECTION_ORTHOGRAPHIC = 1;
 
 constexpr uint32_t FLAGS_SELECTED             = 1 <<  0;
 constexpr uint32_t FLAGS_HIGHLIGHTED          = 1 <<  1;
@@ -191,6 +202,10 @@ struct StageData {
 	uint32_t color;
 	uint32_t flags;
 	float depth;
+	// RaDe-GS geometry payload. rayPlane stores (px, py, tc), where tc is
+	// the camera-to-Gaussian-center distance in ray space.
+	glm::vec3 rayPlane;
+	glm::vec3 normal;
 
 	// // Padding to 64 byte
 	// float padding[10];
@@ -311,15 +326,10 @@ constexpr int MATERIAL_MODE_TEXTURED       = 4;
 struct TriangleMaterial{
 	vec4 color = vec4{1.0f, 0.0f, 0.0f, 1.0f};
 	int mode = MATERIAL_MODE_COLOR;
+	bool doubleSided = false;
 	Texture texture;
 	vec2 uv_offset = {0.0f, 0.0f};
 	vec2 uv_scale = {1.0f, 1.0f};
-};
-
-struct TriangleModelQueue{
-	uint32_t count;
-	TriangleData* geometries;
-	TriangleMaterial* materials;
 };
 
 struct Line{
@@ -343,6 +353,7 @@ struct RemainingOpacity{
 struct PointData{
 	uint32_t count = 0;
 	uint32_t numUploaded = 0;
+	int pixelSize = 2;
 	bool visible = true;
 	bool locked = false;
 
@@ -389,6 +400,21 @@ struct GaussianData{
 	Color* color               = nullptr;
 	uint32_t* color_resolved   = nullptr;
 	float* sphericalHarmonics  = nullptr;
+	// TSOG stores signed DC and a shared higher-order SH palette. Opacity is
+	// evaluated at the current playback time before staging any camera.
+	const vec3* tsogDC = nullptr;
+	const vec3* tsogShPalette = nullptr;
+	const uint16_t* tsogShLabels = nullptr;
+	const float* tsogOpacity = nullptr;
+	#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+	// GaussianSelector writes a compact-stage identity sidecar only while an
+	// evidence request is active.  Non-target nodes keep selectorTarget=false
+	// and still participate as occluders.
+	uint32_t selectorSnapshotBase = 0;
+	const uint32_t* selectorLocalToSnapshot = nullptr;
+	bool selectorTarget = false;
+	const uint64_t* selectorPreviewWords = nullptr;
+	#endif
 
 	Cov3DElements* cov3d       = nullptr;
 
@@ -447,6 +473,21 @@ struct DbgProfileTime{
 	uint64_t t_end;
 };
 
+constexpr uint32_t MEASUREMENT_PROFILE_MAX_SAMPLES = 512;
+
+struct MeasurementDepthSample{
+	float depth;
+	float weight;
+};
+
+struct MeasurementDepthProfile{
+	uint32_t count;
+	uint32_t overflow;
+	int pixelX;
+	int pixelY;
+	MeasurementDepthSample samples[MEASUREMENT_PROFILE_MAX_SAMPLES];
+};
+
 struct DeviceState{
 	int counter;
 
@@ -471,16 +512,26 @@ struct DeviceState{
 		uint32_t numAccepted;
 		uint32_t numRejected;
 	} dbg;
+
+	MeasurementDepthProfile measurementProfile;
 };
 
 struct RenderTarget{
 	uint64_t* framebuffer = nullptr;
+	float* measurementDepth = nullptr;
+	#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+	uint32_t* selectorStageRows = nullptr;
+	#endif
 	uint64_t* indexbuffer = nullptr;
 	int width;
 	int height;
 	mat4 view;
 	mat4 proj;
 	mat4 VP;
+	int projectionMode = PROJECTION_PERSPECTIVE;
+	// 预览独立求 SH 颜色并隐藏编辑高亮，不改写主视图缓存。
+	bool cameraPreview = false;
+	bool usePrecomputedCov3D = false;
 	bool isLeft = false;
 	bool isRight = false;
 };
@@ -501,12 +552,19 @@ struct Uniforms{
 	int showRing;
 	int makePoints;
 	int rendermode;
+	int splatRenderer;
 	int brushColorMode;
 	int intersectionMode;
 	uint32_t fragmentCounter;
 	float splatSize;
 	bool disableFrustumCulling;
 	bool cullSmallSplats;
+	int coreTailK;
+	float coreTailCoreAlphaThreshold;
+	float coreTailCoreOpacity;
+	int measurementDepthMode;
+	float measurementTransmittanceThreshold;
+	bool enableRaDeGeometry;
 
 	struct {
 		bool show;

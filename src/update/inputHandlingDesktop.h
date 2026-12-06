@@ -22,6 +22,8 @@ void SplatEditor::setAction(shared_ptr<InputAction> action){
 }
 
 void SplatEditor::inputHandlingDesktop(){
+	// 相机轨迹操作优先消费输入，避免同时移动场景或触发选择工具。
+	if(cameraStudio->handleDesktopInput()) return;
 
 	auto editor = SplatEditor::instance;
 	auto& settings = editor->settings;
@@ -113,9 +115,9 @@ void SplatEditor::inputHandlingDesktop(){
 				}
 			}
 		}else if (isCtrlDown && Runtime::getKeyAction('z') == GLFW_PRESS) {
-			editor->undo();
+			if(!state.currentAction || !state.currentAction->undoInteractionStep()) editor->undo();
 		}else if (isCtrlDown && Runtime::getKeyAction('y') == GLFW_PRESS) {
-			editor->redo();
+			if(!state.currentAction || !state.currentAction->redoInteractionStep()) editor->redo();
 		}if(isSpaceDown && !wasSpaceDown){
 			
 			if(settings.splatRenderer == SPLATRENDERER_3DGS){

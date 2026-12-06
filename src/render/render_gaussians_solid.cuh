@@ -105,12 +105,7 @@ void kernel_render_gaussians_solid(
 			data.imgpos = vec2(stageData.imgPos_encoded) / 10.0f;
 			data.depth = depth;
 			// data.flags = stageData.flags;
-			data.colors = vec4{
-				(C >>  0) & 0xff,
-				(C >>  8) & 0xff,
-				(C >> 16) & 0xff,
-				((C >> 24) & 0xff) / 255.0f,
-			};
+			data.colors = unpackStagedColor(C, stageData.flags, 1.0f);
 
 			sh_rasterdata[threadIdx.x] = data;
 		}
@@ -133,7 +128,7 @@ void kernel_render_gaussians_solid(
 			float sB = dot(rasterdata.dir2, pFrag); 
 			float w = (sT * sT + sB * sB);
 
-			if(rasterdata.depth > depth) break;
+			if(rasterdata.depth >= depth) break;
 			if(pixel_x >= width || pixel_y >= height) break;
 			
 			// Splat boundary at w = 1.0. The remaining part of the gaussian is discarded.
@@ -165,7 +160,7 @@ void kernel_render_gaussians_solid(
 				{
 					depth = rasterdata.depth;
 					uint64_t udepth = __float_as_uint(depth);
-					uint64_t pixel = (udepth << 32) | 0x00000000;
+					uint64_t pixel = (udepth << 32) | uint32_t(target.framebuffer[pixelID]);
 					
 					target.framebuffer[pixelID] = pixel;
 					
@@ -395,7 +390,7 @@ void kernel_render_gaussians_solid(
 // 			__half sB = rasterdata.dir2.x * pFrag.x + rasterdata.dir2.y * pFrag.y;
 // 			__half w = (sT * sT + sB * sB);
 
-// 			if(rasterdata.depth > depth) break;
+// 			if(rasterdata.depth >= depth) break;
 // 			if(pixel_x >= width || pixel_y >= height) break;
 			
 // 			// Splat boundary at w = 1.0. The remaining part of the gaussian is discarded.

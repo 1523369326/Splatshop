@@ -16,6 +16,7 @@ A precompiled windows binary is available [here](http://users.cg.tuwien.ac.at/ms
 
 <ul>
 	<li> Undo and Redo
+	<li> Mix Gaussian PLY, point cloud PLY, OBJ/glTF meshes and animated TSOG 4D Gaussian clips in one viewport. Select a TSOG layer to seek or adjust playback speed. See the <a href="doc/运行.md">build and playback guide</a>.
 	<li> Virtual Reality viewing and editing
 	<li> Select via brush, sphere, rectangle; Delete with brush or del button
 	<li> Translate, scale, rotate of selected nodes or splats.
@@ -23,13 +24,39 @@ A precompiled windows binary is available [here](http://users.cg.tuwien.ac.at/ms
 	<li> No pip or conda issues! (no Python)
 	<li> CUDA Driver API - Can edit and hot-reload CUDA code like shaders.
 	<li> Includes support for <a href="https://github.com/nerficg-project/HTGS">perspective-correct gaussians</a>. (Splat models need to be trained with respective method)
+	<li> Viewer-side reproductions of Sort-Free weighted-sum rendering, Core-Tail hybrid transparency, and RaDe-GS geometry rendering.
+	<li> Two-point measurement with four configurable depth-picking methods, including multi-surface CDF/PDF peak selection.
 </ul>
+
+### Research Reproductions and Experimental Rendering
+
+This fork includes viewer-side reproductions and adaptations of several Gaussian-splatting papers. These implementations focus on interactive inference and visualization inside Splatshop; they do not reproduce the papers' complete training pipelines, loss functions, or benchmark results.
+
+| Feature | Reference | Implementation in Splatshop | How to enable |
+|---|---|---|---|
+| **Sort-Free** | [Sort-Free Gaussian Splatting via Weighted Sum Rendering](https://arxiv.org/abs/2410.18931) (ICLR 2025) | Bypasses depth/fragment sorting and uses exponential depth-weighted sum rendering. The current viewer uses fixed weighting parameters and can be used to compare sort-free rendering on loaded models; reproducing the paper's full quality also requires its training procedure and learned view-dependent opacity. | In **Appearance**, select **Splat Renderer -> Sort-free**. |
+| **Core-Tail** | [Efficient Perspective-Correct 3D Gaussian Splatting Using Hybrid Transparency](https://fhahlbohm.github.io/htgs/) (Eurographics 2025) | Reproduces the hybrid-transparency blending component on the regular 3DGS path: the first `K` sufficiently opaque fragments form an exactly alpha-blended core, while the remaining fragments are accumulated in an order-independent tail. | Select **Splat Renderer -> 3DGS**, then **Core-Tail**. Adjust **Core K**, **Core alpha cutoff**, and **Core blend opacity** in the controls. |
+| **RaDe-GS Geometry** | [RaDe-GS: Rasterizing Depth in Gaussian Splatting](https://arxiv.org/abs/2406.01467) | Reproduces the ray-plane geometry evaluation used to obtain alpha-composited expected depth and camera-space normals from ordinary 3D Gaussians. | Enable **RaDe-GS geometry** in **Appearance**, open **Controls**, then choose **Color**, **Expected depth**, or **Camera-space normal**. |
+
+The experimental renderers are selectable at runtime and CUDA kernels are compiled when the application starts. Some combinations use different intermediate data layouts, so enabling **RaDe-GS geometry** intentionally switches rendering to the compatible staged 3DGS path.
+
+### Two-Point Measurement and Depth Picking
+
+Click **Measure** in the toolbar, choose a depth-picking method, and press **Start measurement**. Pick two locations to display their Euclidean distance in world units. Measurements remain visible as an overlay and can be removed individually.
+
+| Depth method | Description | Typical use |
+|---|---|---|
+| **First transmittance crossing** | Selects the first Gaussian after accumulated transmittance falls below the configurable `T` threshold. | Stable front-surface picking with an adjustable opacity threshold. |
+| **Weighted expected depth** | Computes depth from alpha-contribution-weighted samples along the pixel ray. | Smooth depth estimates on opaque or softly blended surfaces. |
+| **Maximum-weight Gaussian depth** | Uses the depth of the Gaussian with the largest alpha contribution. | Picking the dominant local surface without averaging foreground and background depths. |
+| **CDF/PDF multi-surface depth** | Builds a per-ray depth distribution, smooths its PDF, detects multiple peaks, and lets the user select or drag to the intended surface before accepting each endpoint. This reproduces the multi-modal depth-distribution and peak-selection idea from [TSPE-GS: Probabilistic Depth Extraction for Semi-Transparent Surface Reconstruction via 3D Gaussian Splatting](https://arxiv.org/abs/2511.09944), adapted here for interactive measurement rather than the paper's full surface-reconstruction pipeline. | Disambiguating multiple visible surfaces, including geometry behind glass or other semi-transparent regions. |
+
+For CDF/PDF picking, click a ray and wait for its GPU samples. The selector shows the PDF in yellow, CDF in blue, detected peaks in orange, and the selected depth in green. Choose a detected peak or drag the green marker, accept the point, and repeat for the second endpoint.
 
 ### Known Issues
 <ul>
 	<li> Academic Prototype - expect a fair amount of bugs and crashes -> Consider it an "alpha" version.
 	<li> VR only on windows - No idea how to include OpenVR on linux. 
-	<li> No Spherical Harmonics due to large mem req. with modest gains - we will check out more frugal SH options in the future. 
 	<li> CUDA Driver API - Long startup because CUDA compiles at runtime. 
 	<li> No precompiled binaries yet. 
 	<li> Undo and redo may not cover all functionality yet. 
@@ -46,6 +73,7 @@ Dependencies:
 * CUDA 12.4
 * Visual Studio 2022 (version 17.10.3)
 * CMake 3.27
+* zlib and libwebp development libraries discoverable by CMake
 * RTX 4070 or better recommended. 
 
 Create Visual Studio solution files in a build folder via cmake:
@@ -74,6 +102,7 @@ Running from project directory is semi-important because the editor will look fo
 
 Dependencies:
 * gcc 14, g++14
+* zlib and libwebp development packages
 * CUDA 12.4 or higher
 * NVIDIA driver version 550 or higher. (Lower may cause issues when compiling GPUSorting)
 
@@ -100,6 +129,50 @@ export LD_LIBRARY_PATH=~/gcc-14.1.0/x86_64-linux-gnu/libstdc++-v3/src/.libs:$LD_
 ```
 
 </details>
+
+### Mixed Gaussian, mesh and point cloud rendering
+
+Drop 3DGS PLY, point cloud PLY and mesh files (OBJ, glTF or GLB) into the same window, or pass their paths as arguments to `SplatEditor`. Layers share world coordinates and camera depth. The runnable example combines a Gaussian sphere, a triangle mesh and a colored point cloud. [Windows build and mixed-scene example](doc/运行.md)
+
+### GaussianSelector (Windows)
+
+GaussianSelector is integrated into the main editor and enabled by default.
+To update an existing build that cached the feature as OFF, run from the repository root:
+
+```powershell
+cmake -S . -B build -DSPLATSHOP_ENABLE_GAUSSIAN_SELECTOR=ON -DSPLATSHOP_FETCH_GAUSSIAN_SELECTOR_DEPS=ON
+cmake --build build --config Release --target SplatEditor -- /m
+.\build\Release\SplatEditor.exe
+```
+
+The first configuration fetches pinned igraph sources unless a local source is supplied.
+Click **Dev** next to **Dev&Debug**, then expand **GaussianSelector**.
+Existing Sort-Free, Core-Tail and RaDe-GS controls remain in their original locations.
+See [GaussianSelector usage](docs/gaussian_selector/usage.md) for ROI, strokes and selection history.
+
+### Camera Studio
+
+Open **Dev -> Camera Studio -> Open Camera Studio**. Two in-app panels appear: **Camera Trajectory** and **Camera Preview**; the existing main viewport remains the scene overview.
+
+- **Create a path:** capture the current main view, insert cameras after the selection, click to add cameras on an XY/XZ/YZ plane, draw a stroke, or generate an orbit. The drawing canvas uses a sampled scene map; **Refresh map** updates it after scene changes. Middle drag pans the map and the mouse wheel zooms it.
+- **Adjust cameras:** select a numbered marker in the map, list, or main scene. Drag map markers to change position, use the main scene's move/rotate gizmo (**T/R**), or edit position, rotation, vertical FOV, and segment duration numerically. Drag the selected camera preview to adjust its aim. **Edit selected in main view** switches the existing viewport to that camera: left drag aims, right drag pans, wheel/WASD move, and Q/E move vertically; **Back to overview** restores the overview camera.
+- **Play:** use **Play path**, pause/stop, scrub the timeline, adjust speed, or repeat playback. **Follow path in main view** optionally drives the main camera; otherwise playback stays in the independent preview. Paths support centripetal Catmull-Rom position smoothing, quaternion rotation interpolation, and closed loops.
+- **Save:** camera paths and output settings are saved to a separate JSON file, with path-specific undo/redo. This file is independent of the scene file.
+- **Record:** **Record whole path** writes a silent **AVI/MJPEG** video using the existing JPEG encoder. Set resolution, FPS, quality, and output filename; frames advance deterministically even when rendering is slower than the chosen FPS. UI, trajectory markers, grid/axes, and Gaussian edit highlights are excluded. **Stop recording** finalizes the frames already written. Existing videos are protected unless overwrite is enabled; AVI recording stops before the single-file size limit.
+
+Camera Studio uses the single desktop viewport. Opening it switches off Four Views and Stereo Framebuffer Test. Preview/video reuse the staged renderer (3DGS, Sort-Free, Core-Tail, perspective-correct, and RaDe-GS settings); the optional SoA/Bandwidth/Fragment Intersection layouts remain confined to the main viewport. Preview evaluates camera-dependent SH colors separately from the main camera's cache.
+
+The feature adds no plugin, native window, or encoding program. Reconfigure CMake after adding the source files, then build as usual. New code comments are in concise Chinese.
+
+Camera Studio is organized under `src/camera_studio/`. The `camera_studio_core` library owns path sampling, editing/history, JSON persistence and recording jobs without editor, window or CUDA dependencies. The UI talks to `CameraStudioHost`; `EditorCameraStudioHost` contains the existing editor/rendering integration and releases preview resources before the graphics context shuts down. See [Camera Studio architecture](docs/camera_studio/architecture.md) for the boundaries and remaining renderer constraints.
+
+To build and run the camera core and host-lifecycle regression tests:
+
+```powershell
+cmake -S . -B build -DSPLATSHOP_BUILD_CAMERA_STUDIO_TESTS=ON
+cmake --build build --config Release --target camera_studio_tests camera_studio_lifecycle_tests
+ctest --test-dir build -C Release -R camera_studio_ --output-on-failure
+```
 
 ## Getting Started
 

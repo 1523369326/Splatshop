@@ -4,6 +4,7 @@
 #include "actions/SpherePaintAction.h"
 #include "actions/RectSelectAction.h"
 #include "actions/ThreePointAlignAction.h"
+#include "actions/TwoPointMeasureAction.h"
 #include "actions/GizmoAction.h"
 
 
@@ -419,9 +420,48 @@ void SplatEditor::makeToolbar(){
 				// 	ImGui::SetTooltip("Selection Tool (Shortcut: 4)\nAlt: Deselect\nShift: Add to selection.");
 				// }
 			}
-			
-			ImGui::SameLine();
-			ImGui::Text("       ");
+
+			{ // TWO-POINT MEASURE
+				ImGui::SameLine();
+				ImGui::SetCursorPosX(cx + 1 * (buttonSize.x + padding));
+				if(ImGui::Button("Measure")){
+					ImGui::OpenPopup("Measure settings");
+				}
+				if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
+					ImGui::SetTooltip("Configure depth picking, then start a two-point measurement.");
+				}
+
+				if(ImGui::BeginPopup("Measure settings")){
+					const char* depthModes[] = {
+						"First transmittance crossing",
+						"Weighted expected depth",
+						"Maximum-weight Gaussian depth",
+						"CDF/PDF multi-surface depth",
+					};
+					ImGui::TextUnformatted("Measurement depth");
+					ImGui::Combo("Depth mode", &settings.measurementDepthMode, depthModes, IM_ARRAYSIZE(depthModes));
+
+					if(settings.measurementDepthMode == 0){
+						ImGui::SliderFloat("T threshold", &settings.measurementTransmittanceThreshold, 0.001f, 1.0f, "T < %.3f", ImGuiSliderFlags_Logarithmic);
+						ImGui::TextUnformatted("Records the first Gaussian after transmittance falls below T.");
+					}else if(settings.measurementDepthMode == 1){
+						ImGui::TextUnformatted("Uses alpha-contribution-weighted depth.");
+					}else if(settings.measurementDepthMode == 2){
+						ImGui::TextUnformatted("Uses the depth of the Gaussian with the largest alpha contribution.");
+					}else{
+						ImGui::SliderFloat("PDF smoothing", &settings.measurementPdfBandwidthBins, 0.5f, 8.0f, "%.1f bins");
+						ImGui::TextUnformatted("Click a ray, then drag across its PDF to select a visible or behind-glass surface.");
+					}
+
+					ImGui::Separator();
+					if(ImGui::Button("Start measurement")){
+						shared_ptr<TwoPointMeasureAction> action = make_shared<TwoPointMeasureAction>();
+						editor->setAction(action);
+						ImGui::CloseCurrentPopup();
+					}
+					ImGui::EndPopup();
+				}
+			}
 
 			endSection();
 		}
@@ -631,6 +671,31 @@ void SplatEditor::makeToolbar(){
 			endSection();
 		}
 
+		{ // MULTI-VIEW
+			startSection("Multi-view");
+
+			startHighlightButtonIf(settings.multiView);
+			if(ImGui::Button("Multi-view")){
+				settings.multiView = !settings.multiView;
+			}
+			endHighlightButtonIf();
+			if(ImGui::IsItemHovered()){
+				ImGui::SetTooltip("Toggle the fixed four-camera preview.\nPerspective | Front\nTop | Side");
+			}
+
+			ImGui::RadioButton("Shared-MultiView##multiview", &settings.multiViewPipeline, 0);
+			if(ImGui::IsItemHovered()){
+				ImGui::SetTooltip("One Gaussian submission; camera-independent Cov3D and resolved colors are shared across views.");
+			}
+			ImGui::SameLine();
+			ImGui::RadioButton("Independent##multiview", &settings.multiViewPipeline, 1);
+			if(ImGui::IsItemHovered()){
+				ImGui::SetTooltip("Independent runs projection, sorting and rasterization four times.");
+			}
+
+			endSection();
+		}
+
 		{ // APPEARANCE
 			startSection("Appearance");
 
@@ -646,20 +711,45 @@ void SplatEditor::makeToolbar(){
 			ImGui::RadioButton("Color", &editor->settings.rendermode, RENDERMODE_COLOR); ImGui::SameLine();
 			ImGui::RadioButton("Depth", &editor->settings.rendermode, RENDERMODE_DEPTH); ImGui::SameLine();
 			ImGui::RadioButton("Heat", &editor->settings.rendermode, RENDERMODE_HEATMAP); ImGui::SameLine();
+			ImGui::RadioButton("Core-Tail", &editor->settings.rendermode, RENDERMODE_CORETAIL); ImGui::SameLine();
+
+			if(ImGui::Checkbox("RaDe-GS geometry", &editor->settings.enableRaDeGeometry)){
+				editor->settings.showRaDeGeometryPanel = editor->settings.enableRaDeGeometry;
+				if(!editor->settings.enableRaDeGeometry && editor->settings.rendermode == RENDERMODE_NORMAL)
+					editor->settings.rendermode = RENDERMODE_COLOR;
+			}
+			if(editor->settings.enableRaDeGeometry){
+				ImGui::SameLine();
+				if(ImGui::SmallButton("Controls##rade")) editor->settings.showRaDeGeometryPanel = true;
+			}
 
 			ImGui::SetCursorPosX(cx);
 			ImGui::SetCursorPosY(cy + 24);
 			ImGui::SetNextItemWidth(100.0f);
 			ImGui::SliderFloat("splat size", &editor->settings.splatSize, 0.0f, 2.0f);
+			if(editor->settings.rendermode == RENDERMODE_CORETAIL){
+				ImGui::SetNextItemWidth(100.0f);
+				ImGui::SliderInt("Core K", &editor->settings.coreTailK, 1, 64);
+				ImGui::SetNextItemWidth(100.0f);
+				ImGui::SliderFloat("Core alpha cutoff", &editor->settings.coreTailCoreAlphaThreshold, 0.0f, 0.2f, "%.3f");
+				if(ImGui::IsItemHovered()){
+					ImGui::SetTooltip("Only fragments with alpha at or above this value occupy one of the Core K slots. Other fragments are accumulated in the OIT tail.");
+				}
+			}
 
 			// ImGui::SameLine();
 			ImGui::Text("Splat Renderer: "); ImGui::SameLine();
-			ImGui::RadioButton("3DGS", &editor->settings.splatRenderer, SPLATRENDERER_3DGS); ImGui::SameLine(); 
+			ImGui::RadioButton("3DGS", &editor->settings.splatRenderer, SPLATRENDERER_3DGS); ImGui::SameLine();
 			ImGui::RadioButton("Persp.Correct", &editor->settings.splatRenderer, SPLATRENDERER_PERSPECTIVE_CORRECT); ImGui::SameLine();
 			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
 				string str = "Render splats using 'Efficient Perspective-Correct 3D Gaussian Splatting Using Hybrid Transparency'\n";
 				str += "To be used with correspondingly trained splat models, not suitable with standard 3DGS-trained models. ";
 				ImGui::SetTooltip(str.c_str());
+			}
+			ImGui::RadioButton("Sort-free", &editor->settings.splatRenderer, SPLATRENDERER_SORT_FREE);
+			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
+				ImGui::SetTooltip("Sort-free weighted-sum rasterization.\n"
+					"Skips depth and fragment sorting, then normalizes sum(color * alpha * exp(-sigma * depth^beta)) / sum(alpha * weight).");
 			}
 			
 
@@ -838,7 +928,28 @@ void SplatEditor::makeToolbar(){
 
 	ImGui::End();
 
-	{ // TOOLBAR SECTION LABELS 
+	if(settings.multiView){
+		ImDrawList* overlay = ImGui::GetForegroundDrawList();
+		float halfWidth = float(GLRenderer::width) * 0.5f;
+		float halfHeight = float(GLRenderer::height) * 0.5f;
+		ImU32 divider = IM_COL32(255, 255, 255, 110);
+		overlay->AddLine({halfWidth, 0.0f}, {halfWidth, float(GLRenderer::height)}, divider, 1.0f);
+		overlay->AddLine({0.0f, halfHeight}, {float(GLRenderer::width), halfHeight}, divider, 1.0f);
+
+		auto addViewLabel = [&](const char* label, ImVec2 pos){
+			ImVec2 size = ImGui::CalcTextSize(label);
+			overlay->AddRectFilled({pos.x - 4.0f, pos.y - 2.0f},
+				{pos.x + size.x + 4.0f, pos.y + size.y + 2.0f}, IM_COL32(0, 0, 0, 150), 3.0f);
+			overlay->AddText(pos, IM_COL32(255, 255, 255, 235), label);
+		};
+		float top = toolbar_end.y + 8.0f;
+		addViewLabel("Perspective", {8.0f, top});
+		addViewLabel("Front (Ortho)", {halfWidth + 8.0f, top});
+		addViewLabel("Top (Ortho)", {8.0f, halfHeight + 8.0f});
+		addViewLabel("Side (Ortho)", {halfWidth + 8.0f, halfHeight + 8.0f});
+	}
+
+	{ // TOOLBAR SECTION LABELS
 		uint32_t flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar;
 		ImGui::Begin("Toolbar", nullptr, flags);
 
@@ -884,4 +995,46 @@ void SplatEditor::makeToolbar(){
 
 
 
+}
+
+// Compact, movable controls for the hybrid renderer. The opacity scale affects
+// only the K exact front-to-back blends; it intentionally leaves the OIT tail alone.
+void SplatEditor::makeCoreTailControls(){
+	if(settings.rendermode != RENDERMODE_CORETAIL) return;
+
+	ImGui::SetNextWindowPos(ImVec2(16.0f, 118.0f), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowBgAlpha(0.88f);
+	ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse |
+		ImGuiWindowFlags_NoSavedSettings;
+
+	if(ImGui::Begin("Core-Tail Controls", nullptr, flags)){
+		ImGui::Text("Exact Core: first %d splats", settings.coreTailK);
+		ImGui::SetNextItemWidth(180.0f);
+		ImGui::SliderFloat("Core blend opacity", &settings.coreTailCoreOpacity, 0.0f, 1.0f, "%.2f");
+		if(ImGui::IsItemHovered()){
+			ImGui::SetTooltip("Scales alpha only for the first K exact front-to-back blends.\nThe approximate Tail keeps its original alpha.");
+		}
+		ImGui::TextDisabled("Tail blending is unchanged");
+	}
+	ImGui::End();
+}
+
+void SplatEditor::makeRaDeGeometryControls(){
+	if(!settings.enableRaDeGeometry || !settings.showRaDeGeometryPanel) return;
+
+	ImGui::SetNextWindowPos(ImVec2(16.0f, 118.0f), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowBgAlpha(0.92f);
+	ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse;
+	if(ImGui::Begin("RaDe-GS Geometry", &settings.showRaDeGeometryPanel, flags)){
+		ImGui::TextUnformatted("Ray-plane geometry output");
+		ImGui::Separator();
+		ImGui::RadioButton("Color", &settings.rendermode, RENDERMODE_COLOR);
+		ImGui::RadioButton("Expected depth", &settings.rendermode, RENDERMODE_DEPTH);
+		ImGui::RadioButton("Camera-space normal", &settings.rendermode, RENDERMODE_NORMAL);
+		if(ImGui::IsItemHovered())
+			ImGui::SetTooltip("Alpha-composited RaDe-GS surface normal, encoded as RGB.");
+		ImGui::Separator();
+		ImGui::TextDisabled("Depth: alpha-weighted ray-plane depth");
+	}
+	ImGui::End();
 }
