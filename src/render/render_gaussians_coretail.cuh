@@ -77,12 +77,7 @@ void kernel_render_gaussians_coretail(
 			data.imgpos = vec2(stageData.imgPos_encoded) / 10.0f;
 			data.depth = depth;
 			data.flags = stageData.flags;
-			data.colors = vec4{
-				(C >>  0) & 0xff,
-				(C >>  8) & 0xff,
-				(C >> 16) & 0xff,
-				((C >> 24) & 0xff) / 255.0f,
-			};
+			data.colors = unpackStagedColor(C, stageData.flags, 1.0f);
 			sh_rasterdata[threadIdx.x] = data;
 		}
 
@@ -92,7 +87,7 @@ void kernel_render_gaussians_coretail(
 		if(inside){
 			for(int i = 0; i < splatsInSharedMemory; i++){
 				auto rasterdata = sh_rasterdata[i];
-				if(rasterdata.depth > occlusionDepth) break;
+				if(rasterdata.depth >= occlusionDepth) break;
 
 				vec2 pFrag = {float(pixel_x) - rasterdata.imgpos.x, float(pixel_y) - rasterdata.imgpos.y};
 				float sT = dot(rasterdata.dir1, pFrag);

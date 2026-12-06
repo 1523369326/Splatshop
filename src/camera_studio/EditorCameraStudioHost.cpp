@@ -1,5 +1,6 @@
 #include "EditorCameraStudioHost.h"
 #include "../SplatEditor.h"
+#include "tsog/TsogSceneNode.h"
 #include "cudaGL.h"
 
 #include <array>
@@ -248,29 +249,48 @@ void EditorCameraStudioHost::cancelAction() { impl->editor.setAction(nullptr); }
 
 std::vector<glm::vec3> EditorCameraStudioHost::sampleScenePoints() {
 	std::vector<glm::vec3> points;
-	std::vector<SNSplats*> nodes;
-	impl->editor.scene.process<SNSplats>([&](SNSplats* node) {
-		if(node->visible && !node->hidden && node->dmng.data.count) nodes.push_back(node);
+	struct Source {
+		glm::mat4 world;
+		size_t count;
+		const glm::vec3* positions;
+		const uint32_t* flags;
+	};
+	std::vector<Source> sources;
+	auto& scene = impl->editor.scene;
+	forEachRenderableSplat(scene, [&](SNSplats* node) {
+		const auto& data = node->dmng.data;
+		if(node->visible && !node->hidden && data.count)
+			sources.push_back({node->transform_global, size_t(data.count), data.position, data.flags});
 	});
-	if(nodes.empty()) return points;
+	scene.process<SNPoints>([&](SNPoints* node) {
+		const auto& data = node->manager.data;
+		if(node->visible && !node->hidden && data.count)
+			sources.push_back({node->transform_global, size_t(data.count), data.position, data.flags});
+	});
+	scene.process<SNTriangles>([&](SNTriangles* node) {
+		if(node->visible && !node->hidden && node->data.count)
+			sources.push_back({node->transform_global, size_t(node->data.count) * 3, node->data.position, nullptr});
+	});
+	if(sources.empty()) return points;
 	checkCuda(cuCtxSynchronize(), "Prepare camera map sampling");
-	for(auto node : nodes) {
-		auto& data = node->dmng.data;
-		size_t count = std::min<size_t>(data.count, std::max<size_t>(1, 12000 / nodes.size()));
-		size_t stride = std::max<size_t>(1, size_t(data.count) / count);
+	for(const auto& source : sources) {
+		size_t count = std::min(source.count, std::max<size_t>(1, 12000 / sources.size()));
+		size_t stride = source.count / count;
 		std::vector<glm::vec3> positions(count);
 		std::vector<uint32_t> flags(count);
 		CUDA_MEMCPY2D copy{};
 		copy.srcMemoryType = CU_MEMORYTYPE_DEVICE; copy.dstMemoryType = CU_MEMORYTYPE_HOST;
-		copy.srcDevice = (CUdeviceptr)data.position; copy.srcPitch = stride * sizeof(glm::vec3);
+		copy.srcDevice = (CUdeviceptr)source.positions; copy.srcPitch = stride * sizeof(glm::vec3);
 		copy.dstHost = positions.data(); copy.dstPitch = sizeof(glm::vec3);
 		copy.WidthInBytes = sizeof(glm::vec3); copy.Height = count;
 		if(cuMemcpy2D(&copy) != CUDA_SUCCESS) continue;
-		copy.srcDevice = (CUdeviceptr)data.flags; copy.srcPitch = stride * sizeof(uint32_t);
-		copy.dstHost = flags.data(); copy.dstPitch = sizeof(uint32_t); copy.WidthInBytes = sizeof(uint32_t);
-		if(cuMemcpy2D(&copy) != CUDA_SUCCESS) continue;
+		if(source.flags) {
+			copy.srcDevice = (CUdeviceptr)source.flags; copy.srcPitch = stride * sizeof(uint32_t);
+			copy.dstHost = flags.data(); copy.dstPitch = sizeof(uint32_t); copy.WidthInBytes = sizeof(uint32_t);
+			if(cuMemcpy2D(&copy) != CUDA_SUCCESS) continue;
+		}
 		for(size_t i = 0; i < count; ++i) {
-			auto point = glm::vec3(node->transform_global * glm::vec4(positions[i], 1));
+			auto point = glm::vec3(source.world * glm::vec4(positions[i], 1));
 			if(!(flags[i] & FLAGS_DELETED) && std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z))
 				points.push_back(point);
 		}

@@ -1121,6 +1121,7 @@ void SplatEditor::uploadSplats(SNSplats* node){
 		CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.scale              + sizeof(*gd.scale)             * numUploaded, splats->scale->ptr    + sizeof(*gd.scale)      * numUploaded , sizeof(*gd.scale)      * numToUpload));
 		CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.quaternion         + sizeof(*gd.quaternion)        * numUploaded, splats->rotation->ptr + sizeof(*gd.quaternion) * numUploaded , sizeof(*gd.quaternion) * numToUpload));
 		CURuntime::check(cuMemcpyHtoD((CUdeviceptr)gd.color              + sizeof(*gd.color)             * numUploaded, splats->color->ptr    + sizeof(*gd.color)      * numUploaded , sizeof(*gd.color)      * numToUpload));
+		CURuntime::check(cuMemsetD32((CUdeviceptr)(gd.flags + numUploaded), 0, numToUpload));
 
 		if(gd.shDegree > 0){
 			int64_t shBytesPerSplat = gd.numSHCoefficients * sizeof(float);
@@ -1140,8 +1141,8 @@ void SplatEditor::uploadSplats(SNSplats* node){
 	}
 	
 	bool lastSplatsUploaded = numToUpload > 0 && splats->numSplatsLoaded == splats->numSplats && gd.count == splats->numSplats;
-	if (lastSplatsUploaded) {
-		sortSplatsDevice(node);
+	if (lastSplatsUploaded || splats->readFailed.load()) {
+		if (gd.count) sortSplatsDevice(node);
 
 		// remove splats from node once loading is finished
 		node->splats = nullptr;
@@ -1533,6 +1534,14 @@ CommonLaunchArgs SplatEditor::getCommonLaunchArgs(){
 	return launchArgs;
 };
 
+static CudaModularProgram* compileEditorCudaProgram(const string& path) {
+	CudaModularProgram::CudaModularProgramArgs args{.modules = {path}};
+#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+	args.compileOptions.emplace_back("-DSPLATSHOP_ENABLE_GAUSSIAN_SELECTOR=1");
+#endif
+	return new CudaModularProgram(args);
+}
+
 void SplatEditor::initCudaProgram(){
 
 	cuStreamCreate(&stream_upload, CU_STREAM_NON_BLOCKING);
@@ -1593,6 +1602,11 @@ void SplatEditor::initCudaProgram(){
 	for(Program program : programs){
 		string filename = fs::path(program.path).filename().string();
 		string cubinPath = format("./cubins/{}.cubin", filename);
+		// Mixed-scene kernels use a new launch signature and point layout.
+		if (program.ptr == &prog_points || program.ptr == &prog_triangles)
+			cubinPath = format("./cubins/{}.hybrid-v1.cubin", filename);
+		if (program.ptr == &prog_gaussians_rendering || program.ptr == &prog_gaussians_editing)
+			cubinPath = format("./cubins/{}.tsog-v1.cubin", filename);
 		bool usePrecompiledCubin = fs::exists(cubinPath);
 		#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
 		// HostDeviceInterface structs gain selector fields in an ON build.  Every
@@ -1605,14 +1619,7 @@ void SplatEditor::initCudaProgram(){
 			auto buffer = readBinaryFile(cubinPath);
 			*program.ptr = CudaModularProgram::fromCubin(buffer->data, buffer->size);
 		}else{
-			#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
-			*program.ptr = new CudaModularProgram({
-				.modules = {program.path},
-				.compileOptions = {"-DSPLATSHOP_ENABLE_GAUSSIAN_SELECTOR=1"},
-			});
-			#else
-				*program.ptr = new CudaModularProgram({program.path});
-			#endif
+			*program.ptr = compileEditorCudaProgram(program.path);
 		}
 	}
 

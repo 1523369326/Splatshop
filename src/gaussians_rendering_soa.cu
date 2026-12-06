@@ -20,7 +20,9 @@ using namespace std;
 
 #include "utils.cuh"
 #include "HostDeviceInterface.h"
+#include "render/tsog_projection.cuh"
 #include "math.cuh"
+#include "render/splat_color.cuh"
 #include "./libs/glm/glm/gtc/quaternion.hpp"
 
 namespace cg = cooperative_groups;
@@ -242,6 +244,7 @@ void kernel_stageSplats(
 	int splatIndex = grid.thread_rank();
 
 	if(splatIndex >= model.count) return;
+	if (model.tsogOpacity && !(model.tsogOpacity[splatIndex] >= 1.0f / 255.0f)) return;
 
 	mat4 world = model.transform;
 	mat4 view = target.view;
@@ -262,7 +265,8 @@ void kernel_stageSplats(
 	if(ndc.x < -1.1f || ndc.x >  1.1f) return;
 	if(ndc.y < -1.1f || ndc.y >  1.1f) return;
 
-	vec4 color = model.color[splatIndex].normalized();
+
+	vec4 color = sampleSplatColor(model, splatIndex, worldView);
 
 	vec4 quat = model.quaternion[splatIndex];
 
@@ -325,36 +329,42 @@ void kernel_stageSplats(
 	mat3 T = W * J;
 
 	mat3 cov2Dm = transpose(T) * cov3D * T;
-	cov2Dm[0][0] += 0.2f;
-	cov2Dm[1][1] += 0.2f;
+	const float pixelVariance = model.tsogDC ? 0.3f : 0.2f;
+	cov2Dm[0][0] += pixelVariance;
+	cov2Dm[1][1] += pixelVariance;
 
 	vec3 cov2Dv = vec3(cov2Dm[0][0], cov2Dm[0][1], cov2Dm[1][1]);
 
 	float a = cov2Dv.x;
 	float d = cov2Dv.z;
 	float b = cov2Dv.y;
-	float D = a * d - b * b;
-	float trace = a + d;
-	float traceOver2 = 0.5f * trace;
-	float term2 = sqrt(max(0.05f, traceOver2 * traceOver2 - D));
-	float eigenValue1 = traceOver2 + term2;
-	float eigenValue2 = traceOver2 - term2;
+	float eigenValue1, eigenValue2;
+	vec2 eigenVector1;
+	if (model.tsogDC) {
+		eigenVector1 = tsogProjectedAxes(a, b, d, eigenValue1, eigenValue2);
+	} else {
+		float D = a * d - b * b;
+		float trace = a + d;
+		float traceOver2 = 0.5f * trace;
+		float term2 = sqrt(max(0.05f, traceOver2 * traceOver2 - D));
+		eigenValue1 = traceOver2 + term2;
+		eigenValue2 = traceOver2 - term2;
 
-	if(args.uniforms.cullSmallSplats){
-		// clip tiny gaussians
-		if(eigenValue1 < 0.05f) return;
-		if(eigenValue2 < 0.05f) return;
-	}else{
-		eigenValue1 = max(eigenValue1, 0.0f);
-		eigenValue2 = max(eigenValue2, 0.0f);
+		if(args.uniforms.cullSmallSplats){
+			// clip tiny gaussians
+			if(eigenValue1 < 0.05f) return;
+			if(eigenValue2 < 0.05f) return;
+		}else{
+			eigenValue1 = max(eigenValue1, 0.0f);
+			eigenValue2 = max(eigenValue2, 0.0f);
+		}
+		eigenVector1 = normalize(vec2(b, eigenValue1 - a));
 	}
 
 	if(args.uniforms.makePoints){
 		if(eigenValue1 < 0.105f) return;
 		if(eigenValue2 < 0.105f) return;
 	}
-
-	vec2 eigenVector1 = normalize(vec2(b, eigenValue1 - a));
 	vec2 eigenVector2 = vec2(eigenVector1.y, -eigenVector1.x);
 
 	float splatScale = args.uniforms.splatSize;
@@ -372,7 +382,7 @@ void kernel_stageSplats(
 	decode_stagedata(tmp, basisVector1, basisVector2, tmpdepth);
 
 	// discard small splats with low opacity
-	if(args.uniforms.cullSmallSplats)
+	if(!model.tsogDC && args.uniforms.cullSmallSplats)
 	if(length(_basisVector1) < 5.0f)
 	if(length(_basisVector2) < 5.0f)
 	{
@@ -415,7 +425,7 @@ void kernel_stageSplats(
 	tile_start.y = max(tile_start.y, 0);
 	tile_end.y = min(tile_end.y, int(tiles_y) - 1);
 
-	color = applyColorCorrection(color, colorCorrection);
+	if (!model.tsogDC) color = applyColorCorrection(color, colorCorrection);
 
 	uint32_t flags = model.flags[splatIndex];
 
@@ -481,7 +491,7 @@ void kernel_stageSplats(
 	sd_basisvector1_encoded[visibleSplatID] = encode_basisvector_i16vec2(_basisVector1);
 	sd_basisvector2_encoded[visibleSplatID] = encode_basisvector_i16vec2(_basisVector2);
 	sd_imgPos_encoded[visibleSplatID] = pixelCoord_encoded;
-	sd_color[visibleSplatID] = to32BitColor(color);
+	sd_color[visibleSplatID] = packStagedColor(color, model.tsogDC != nullptr, flags);
 	sd_flags[visibleSplatID] = flags;
 	sd_depth[visibleSplatID] = depth;
 
@@ -791,12 +801,7 @@ void kernel_render_gaussians(
 			data.imgpos = vec2(stageData.imgPos_encoded) / 10.0f;
 			data.depth = depth;
 			data.flags = stageData.flags;
-			data.colors = vec4{
-				(C >>  0) & 0xff,
-				(C >>  8) & 0xff,
-				(C >> 16) & 0xff,
-				((C >> 24) & 0xff) / 255.0f,
-			};
+			data.colors = unpackStagedColor(C, stageData.flags, 1.0f);
 
 			sh_rasterdata[threadIdx.x] = data;
 		}
@@ -824,7 +829,7 @@ void kernel_render_gaussians(
 			float sB = dot(rasterdata.dir2, pFrag); 
 			float w = (sT * sT + sB * sB);
 
-			if(rasterdata.depth > depth) break;
+			if(rasterdata.depth >= depth) break;
 			if(pixel_x >= width || pixel_y >= height) break;
 			
 			// Splat boundary at w = 1.0. The remaining part of the gaussian is discarded.
@@ -857,7 +862,7 @@ void kernel_render_gaussians(
 				{
 					depth = rasterdata.depth;
 					uint64_t udepth = __float_as_uint(depth);
-					uint64_t pixel = (udepth << 32) | 0x00000000;
+					uint64_t pixel = (udepth << 32) | uint32_t(target.framebuffer[pixelID]);
 					
 					target.framebuffer[pixelID] = pixel;
 					

@@ -161,12 +161,7 @@ void kernel_render_gaussians(
 			data.flags = stageData.flags;
 			data.rayPlane = stageData.rayPlane;
 			data.normal = stageData.normal;
-			data.colors = vec4{
-				(C >>  0) & 0xff,
-				(C >>  8) & 0xff,
-				(C >> 16) & 0xff,
-				((C >> 24) & 0xff) / 255.0f,
-			};
+			data.colors = unpackStagedColor(C, stageData.flags, 1.0f);
 
 			sh_rasterdata[threadIdx.x] = data;
 		}
@@ -194,7 +189,7 @@ void kernel_render_gaussians(
 			float sB = dot(rasterdata.dir2, pFrag); 
 			float w = (sT * sT + sB * sB);
 
-			if(rasterdata.depth > depth) break;
+			if(rasterdata.depth >= depth) break;
 			if(pixel_x >= width || pixel_y >= height) break;
 			
 			// Splat boundary at w = 1.0. The remaining part of the gaussian is discarded.
@@ -268,7 +263,7 @@ void kernel_render_gaussians(
 				{
 					depth = rasterdata.depth;
 					uint64_t udepth = __float_as_uint(depth);
-					uint64_t pixel = (udepth << 32) | 0x00000000;
+					uint64_t pixel = (udepth << 32) | uint32_t(target.framebuffer[pixelID]);
 					
 					target.framebuffer[pixelID] = pixel;
 					

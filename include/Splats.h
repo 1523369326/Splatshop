@@ -1,6 +1,7 @@
 #pragma once
 
 
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <print>
@@ -24,8 +25,9 @@ struct Splats {
 	int64_t numSHCoefficients;
 	int64_t shDegree;
 
-	// incremented concurrently - lets hope incrementing an int is atomic
-	int64_t numSplatsLoaded;
+	// The import thread publishes completed records to the render thread.
+	std::atomic<int64_t> numSplatsLoaded{0};
+	std::atomic<bool> readFailed{false};
 
 	glm::mat4 world;
 

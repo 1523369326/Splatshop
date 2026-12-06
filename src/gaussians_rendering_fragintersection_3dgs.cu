@@ -11,8 +11,8 @@
 #define GLM_FORCE_CUDA
 #define CUDA_VERSION 12000
 
-// #define INTERSECTION_3DGS
-#define INTERSECTION_TIGHTBB
+// #define FRAG_STAGE_3DGS
+#define FRAG_STAGE_TIGHTBB
 
 namespace std{
 	using size_t = ::size_t;
@@ -27,7 +27,9 @@ using namespace std;
 
 #include "utils.cuh"
 #include "HostDeviceInterface.h"
+#include "render/tsog_projection.cuh"
 #include "math.cuh"
+#include "render/splat_color.cuh"
 
 namespace cg = cooperative_groups;
 
@@ -173,82 +175,6 @@ __half2 decode_basisvector_i16vec2_half2(glm::i16vec2 encoded){
 
 #endif
 
-// based on https://github.com/sjtuzq/point-radiance/blob/main/modules/sh.py (Differentiable Point-Based Radiance Fields for Efficient View Synthesis)
-// and Inria 3DGS forward.cu - computeColorFromSH() (3D Gaussian Splatting for Real-Time Radiance Field Rendering)
-vec3 getHarmonics(
-	int degree, 
-	int numCoefficients, 
-	vec3 camdir,
-	vec3* sh
-){
-	// SH coefficients from https://github.com/sjtuzq/point-radiance/blob/main/modules/sh.py
-	// (BSD 2-clause license), Copyright 2021 The PlenOctree Authors.
-	// constexpr float C0 = 0.28209479177387814;
-	constexpr float C1 = 0.4886025119029199;
-	constexpr float C2[] = {
-		 1.0925484305920792f,
-		-1.0925484305920792f,
-		 0.31539156525252005f,
-		-1.0925484305920792f,
-		 0.5462742152960396f
-	};
-	constexpr float C3[] = {
-		-0.5900435899266435f,
-		 2.890611442640554f,
-		-0.4570457994644658f,
-		 0.3731763325901154f,
-		-0.4570457994644658f,
-		 1.445305721320277f,
-		-0.5900435899266435f
-	};
-	constexpr float C4[] = {
-		 2.5033429417967046f,
-		-1.7701307697799304f,
-		 0.9461746957575601f,
-		-0.6690465435572892f,
-		 0.10578554691520431f,
-		-0.6690465435572892f,
-		 0.47308734787878004f,
-		-1.7701307697799304f,
-		 0.6258357354491761f,
-	};
-	
-	vec3 result = {0.0f, 0.0f, 0.0f};
-	result = result -
-		C1 * camdir.y * sh[0] + 
-		C1 * camdir.z * sh[1] - 
-		C1 * camdir.x * sh[2];
-
-	float xx = camdir.x * camdir.x;
-	float yy = camdir.y * camdir.y;
-	float zz = camdir.z * camdir.z;
-	float xy = camdir.x * camdir.y; 
-	float yz = camdir.y * camdir.z; 
-	float xz = camdir.x * camdir.z;
-
-	if(degree > 1){
-		result = result +
-			C2[0] * xy * sh[3] +
-			C2[1] * yz * sh[4] +
-			C2[2] * (2.0f * zz - xx - yy) * sh[5] +
-			C2[3] * xz * sh[6] +
-			C2[4] * (xx - yy) * sh[7];
-	}
-
-	if(degree > 2){
-		result = result +
-			C3[0] * camdir.y * (3.0f * xx - yy) * sh[8] +
-			C3[1] * xy * camdir.z * sh[9] +
-			C3[2] * camdir.y * (4.0f * zz - xx - yy) * sh[10] +
-			C3[3] * camdir.z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh[11] +
-			C3[4] * camdir.x * (4.0f * zz - xx - yy) * sh[12] +
-			C3[5] * camdir.z * (xx - yy) * sh[13] +
-			C3[6] * camdir.x * (xx - 3.0f * yy) * sh[14];
-	}
-
-	return result;
-}
-
 // We need the same iteration logic for "touched" tiles in multiple kernels. 
 template <typename Function>
 void forEachTouchedTile_3dgs(vec2 splatCoord, vec2 basisVector1, vec2 basisVector2, RenderTarget target, Function f){
@@ -341,6 +267,7 @@ void kernel_stageSplats(
 	int splatIndex = grid.thread_rank();
 
 	if(splatIndex >= model.count) return;
+	if (model.tsogOpacity && !(model.tsogOpacity[splatIndex] >= 1.0f / 255.0f)) return;
 
 	mat4 world = model.transform;
 	mat4 view = target.view;
@@ -372,7 +299,8 @@ void kernel_stageSplats(
 	if(ndc.x < -1.1f || ndc.x >  1.1f) return;
 	if(ndc.y < -1.1f || ndc.y >  1.1f) return;
 
-	vec4 color = model.color[splatIndex].normalized();
+
+	vec4 color = sampleSplatColor(model, splatIndex, worldView);
 
 	// WIP
 	// if(model.shDegree > 0){
@@ -447,36 +375,42 @@ void kernel_stageSplats(
 	mat3 T = W * J;
 
 	mat3 cov2Dm = transpose(T) * cov3D * T;
-	cov2Dm[0][0] += 0.2f;
-	cov2Dm[1][1] += 0.2f;
+	const float pixelVariance = model.tsogDC ? 0.3f : 0.2f;
+	cov2Dm[0][0] += pixelVariance;
+	cov2Dm[1][1] += pixelVariance;
 
 	vec3 cov2Dv = vec3(cov2Dm[0][0], cov2Dm[0][1], cov2Dm[1][1]);
 
 	float a = cov2Dv.x;
 	float d = cov2Dv.z;
 	float b = cov2Dv.y;
-	float D = a * d - b * b;
-	float trace = a + d;
-	float traceOver2 = 0.5f * trace;
-	float term2 = sqrt(max(0.05f, traceOver2 * traceOver2 - D));
-	float eigenValue1 = traceOver2 + term2;
-	float eigenValue2 = traceOver2 - term2;
+	float eigenValue1, eigenValue2;
+	vec2 eigenVector1;
+	if (model.tsogDC) {
+		eigenVector1 = tsogProjectedAxes(a, b, d, eigenValue1, eigenValue2);
+	} else {
+		float D = a * d - b * b;
+		float trace = a + d;
+		float traceOver2 = 0.5f * trace;
+		float term2 = sqrt(max(0.05f, traceOver2 * traceOver2 - D));
+		eigenValue1 = traceOver2 + term2;
+		eigenValue2 = traceOver2 - term2;
 
-	if(args.uniforms.cullSmallSplats){
-		// clip tiny gaussians
-		if(eigenValue1 < 0.05f) return;
-		if(eigenValue2 < 0.05f) return;
-	}else{
-		eigenValue1 = max(eigenValue1, 0.0f);
-		eigenValue2 = max(eigenValue2, 0.0f);
+		if(args.uniforms.cullSmallSplats){
+			// clip tiny gaussians
+			if(eigenValue1 < 0.05f) return;
+			if(eigenValue2 < 0.05f) return;
+		}else{
+			eigenValue1 = max(eigenValue1, 0.0f);
+			eigenValue2 = max(eigenValue2, 0.0f);
+		}
+		eigenVector1 = normalize(vec2(b, eigenValue1 - a));
 	}
 
 	if(args.uniforms.makePoints){
 		if(eigenValue1 < 0.105f) return;
 		if(eigenValue2 < 0.105f) return;
 	}
-
-	vec2 eigenVector1 = normalize(vec2(b, eigenValue1 - a));
 	vec2 eigenVector2 = vec2(eigenVector1.y, -eigenVector1.x);
 
 	float splatScale = args.uniforms.splatSize;
@@ -494,7 +428,7 @@ void kernel_stageSplats(
 	decode_stagedata(tmp, basisVector1, basisVector2, tmpdepth);
 
 	// discard small splats with low opacity
-	if(args.uniforms.cullSmallSplats)
+	if(!model.tsogDC && args.uniforms.cullSmallSplats)
 	if(length(_basisVector1) < 5.0f)
 	if(length(_basisVector2) < 5.0f)
 	{
@@ -537,7 +471,7 @@ void kernel_stageSplats(
 	tile_start.y = max(tile_start.y, 0);
 	tile_end.y = min(tile_end.y, int(tiles_y) - 1);
 
-	color = applyColorCorrection(color, colorCorrection);
+	if (!model.tsogDC) color = applyColorCorrection(color, colorCorrection);
 
 	uint32_t flags = model.flags[splatIndex];
 
@@ -587,8 +521,8 @@ void kernel_stageSplats(
 
 	StageData stuff;
 	stuff.imgPos_encoded       = pixelCoord_encoded;
-	stuff.flags                = flags;
-	stuff.color                = to32BitColor(color);
+	stuff.color = packStagedColor(color, model.tsogDC != nullptr, flags);
+	stuff.flags = flags;
 	
 	encode_stagedata(stuff, _basisVector1, _basisVector2, depth);
 
@@ -598,11 +532,11 @@ void kernel_stageSplats(
 	// Count tile fragments that each splat produces
 	uint32_t tileFrags = 0;
 
-	#if defined(INTERSECTION_3DGS)
+	#if defined(FRAG_STAGE_3DGS)
 		forEachTouchedTile_3dgs(pixelCoord, basisVector1, basisVector2, target, [&](uint32_t tile_x, uint32_t tile_y){
 			tileFrags++;
 		});
-	#elif defined(INTERSECTION_TIGHTBB)
+	#elif defined(FRAG_STAGE_TIGHTBB)
 		forEachTouchedTile_tightBB(pixelCoord, basisVector1, basisVector2, target, [&](uint32_t tile_x, uint32_t tile_y){
 			tileFrags++;
 		});
@@ -649,6 +583,7 @@ void kernel_stageSplats_perspectivecorrect(
 	constexpr int BLOCK_SIZE = TILE_SIZE_PERSPCORRECT * TILE_SIZE_PERSPCORRECT;
 
 	if(splatIndex >= model.count) return;
+	if (model.tsogOpacity && !(model.tsogOpacity[splatIndex] >= 1.0f / 255.0f)) return;
 
 	mat4 world = model.transform;
 	mat4 view = target.view;
@@ -660,7 +595,8 @@ void kernel_stageSplats_perspectivecorrect(
 	float z_view = dot(M3, splatPos);
 	if (z_view < 0.2f || z_view > 1000.0f) return;
 
-	vec4 color = model.color[splatIndex].normalized();
+
+	vec4 color = sampleSplatColor(model, splatIndex, worldView);
 	if (color.a < MIN_ALPHA_THRESHOLD) return;
 	vec4 quat = model.quaternion[splatIndex];
 	mat3 rotation = glm::mat3_cast(glm::quat(quat.x, quat.y, quat.z, quat.w));
@@ -718,7 +654,7 @@ void kernel_stageSplats_perspectivecorrect(
 	int n_touched_tiles = (screen_bounds.z - screen_bounds.x) * (screen_bounds.w - screen_bounds.y);
 	if (n_touched_tiles == 0) return;
 
-	color = applyColorCorrection(color, colorCorrection);
+	if (!model.tsogDC) color = applyColorCorrection(color, colorCorrection);
 
 	uint32_t flags = model.flags[splatIndex];
 
@@ -769,7 +705,7 @@ void kernel_stageSplats_perspectivecorrect(
 	stuff.VPMT2 = VPMT2;
 	stuff.VPMT4 = VPMT4;
 	stuff.MT3 = vec4(dot(M3, T[0]), dot(M3, T[1]), dot(M3, T[2]), z_view);
-	stuff.color = to32BitColor(color);
+	stuff.color = packStagedColor(color, model.tsogDC != nullptr, flags);
 	stuff.flags = flags;
 
 	staging_depth[visibleSplatID] = z_view;
@@ -854,7 +790,7 @@ void kernel_createTilefragmentArray(
 
 	uint32_t fragmentOffset = prefixsum[index];
 	
-	#if defined(INTERSECTION_3DGS)
+	#if defined(FRAG_STAGE_3DGS)
 		forEachTouchedTile_3dgs(pixelCoord, basisVector1, basisVector2, target, [&](uint32_t tile_x, uint32_t tile_y){
 			uint32_t tileID = tile_x + tile_y * tiles_x;
 			
@@ -863,7 +799,7 @@ void kernel_createTilefragmentArray(
 			
 			fragmentOffset++;
 		});
-	#elif defined(INTERSECTION_TIGHTBB)
+	#elif defined(FRAG_STAGE_TIGHTBB)
 		forEachTouchedTile_tightBB(pixelCoord, basisVector1, basisVector2, target, [&](uint32_t tile_x, uint32_t tile_y){
 			uint32_t tileID = tile_x + tile_y * tiles_x;
 			
@@ -1349,12 +1285,7 @@ void kernel_render_gaussians_perspectivecorrect(
 			int splatIndex = indices[current_fetch_idx];
 			StageData_perspectivecorrect stageData = stagedatas[splatIndex];
 			uint32_t C = stageData.color;
-			vec4 rgba = vec4{
-				(C >>  0) & 0xff,
-				(C >>  8) & 0xff,
-				(C >> 16) & 0xff,
-				(C >> 24) & 0xff,
-			 } / 255.0f;
+			vec4 rgba = unpackStagedColor(stageData.color, stageData.flags, 1.0f / 255.0f);
 			collected_VPMT1[thread_rank] = stageData.VPMT1;
 			collected_VPMT2[thread_rank] = stageData.VPMT2;
 			collected_VPMT4[thread_rank] = stageData.VPMT4;

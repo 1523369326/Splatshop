@@ -8,6 +8,7 @@ option(SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR "Enable the GaussianSelector host/UI i
 option(SPLATSHOP_BUILD_GAUSSIAN_SELECTOR_TESTS "Build the dependency-free GaussianSelector core tests" OFF)
 option(SPLATSHOP_FETCH_GAUSSIAN_SELECTOR_DEPS "Fetch pinned GaussianSelector dependencies" ON)
 option(SPLATSHOP_BUILD_CAMERA_STUDIO_TESTS "Build Camera Studio tests without a GPU or window" OFF)
+option(SPLATSHOP_BUILD_HYBRID_SCENE_TESTS "Build mixed-scene import and CUDA rendering tests" OFF)
 
 
 # add_subdirectory(./libs/openvr-master)
@@ -47,6 +48,24 @@ endif (WIN32)
 
 add_executable(${TARGET_NAME} ${SplatEditor_SOURCES})
 include(cmake/camera_studio.cmake)
+include(cmake/tsog.cmake)
+add_library(hybrid_geometry STATIC src/hybrid_scene/GeometryIO.cpp)
+target_include_directories(hybrid_geometry PUBLIC src libs/glm)
+target_sources(${TARGET_NAME} PRIVATE src/hybrid_scene/SceneImport.cpp)
+target_link_libraries(${TARGET_NAME} hybrid_geometry)
+
+if(SPLATSHOP_BUILD_HYBRID_SCENE_TESTS)
+    enable_testing()
+    add_executable(hybrid_geometry_tests tests/hybrid_scene/geometry_io_tests.cpp)
+    target_link_libraries(hybrid_geometry_tests PRIVATE hybrid_geometry)
+    add_test(NAME hybrid_geometry COMMAND hybrid_geometry_tests)
+    add_executable(hybrid_gltf_tests tests/hybrid_scene/gltf_io_tests.cpp
+        src/loader/GLBLoader.cpp include/ImageLoader.cpp)
+    target_include_directories(hybrid_gltf_tests PRIVATE src include libs libs/glm)
+    add_test(NAME hybrid_gltf COMMAND hybrid_gltf_tests)
+    add_subdirectory(tests/hybrid_render)
+    add_subdirectory(tests/tsog)
+endif()
 
 if(MSVC)
 	target_compile_options(${TARGET_NAME} PRIVATE /utf-8)

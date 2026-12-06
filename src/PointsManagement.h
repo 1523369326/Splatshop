@@ -23,15 +23,14 @@ struct PointDataManager{
 		data.flags         = (uint32_t*)vm_flags->cptr;
 	}
 
-	~PointDataManager(){
-		// TODO: free memory
-	}
-
-	// commit sufficient physical memory for the given amount of splats
-	void commit(uint64_t numSplats){
-		vm_position  ->commit(sizeof(*data.position  ) * numSplats);
-		vm_color     ->commit(sizeof(*data.color     ) * numSplats);
-		vm_flags     ->commit(sizeof(*data.flags     ) * numSplats);
+	void commit(uint64_t numPoints){
+		vm_position->commit(sizeof(*data.position) * numPoints);
+		vm_color->commit(sizeof(*data.color) * numPoints);
+		vm_flags->commit(sizeof(*data.flags) * numPoints);
+		// Growing a virtual allocation may move its base address.
+		data.position = reinterpret_cast<vec3*>(vm_position->cptr);
+		data.color = reinterpret_cast<uint32_t*>(vm_color->cptr);
+		data.flags = reinterpret_cast<uint32_t*>(vm_flags->cptr);
 	}
 
 	uint64_t getGpuMemoryUsage(){
