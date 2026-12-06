@@ -24,7 +24,7 @@ void makeSavefileProject(){
 	ImGui::SetNextItemWidth(1000.0f);
 	ImGui::InputText("", pathBuffer, 1024);
 
-	ImGui::Text("This export writes a PLY for each Gaussian layer. Keep the original mesh and point cloud files to reopen them.");
+	ImGui::Text("This export writes a PLY for each editable Gaussian layer. Keep the original TSOG, mesh and point cloud files to reopen them.");
 
 	ImVec2 textSize = ImGui::CalcTextSize("Cancel");
 

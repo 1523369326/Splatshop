@@ -1,5 +1,6 @@
 #include "EditorCameraStudioHost.h"
 #include "../SplatEditor.h"
+#include "tsog/TsogSceneNode.h"
 #include "cudaGL.h"
 
 #include <array>
@@ -256,7 +257,7 @@ std::vector<glm::vec3> EditorCameraStudioHost::sampleScenePoints() {
 	};
 	std::vector<Source> sources;
 	auto& scene = impl->editor.scene;
-	scene.process<SNSplats>([&](SNSplats* node) {
+	forEachRenderableSplat(scene, [&](SNSplats* node) {
 		const auto& data = node->dmng.data;
 		if(node->visible && !node->hidden && data.count)
 			sources.push_back({node->transform_global, size_t(data.count), data.position, data.flags});

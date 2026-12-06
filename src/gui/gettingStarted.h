@@ -14,7 +14,8 @@ void SplatEditor::makeGettingStarted(){
 
 			
 			ImGui::Text("Loading a scene");
-			ImGui::Text("- Drop Gaussian PLY, point cloud PLY, and OBJ or glTF/GLB meshes together.");
+			ImGui::Text("- Drop Gaussian or point cloud PLY, OBJ/glTF meshes, and animated TSOG clips together.");
+			ImGui::Text("- Select a TSOG layer to pause, seek, loop, or change its playback speed.");
 			ImGui::Text("- You can also pass one or more file paths to SplatEditor at startup.");
 			ImGui::Text("- Double-click a layer to frame it. Use its eye to toggle visibility.");
 

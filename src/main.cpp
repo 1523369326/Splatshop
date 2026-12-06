@@ -44,9 +44,11 @@ void importAssets(const vector<fs::path>& paths) {
 	const bool firstImport = editor->scene.world->children.empty();
 	bool loadedAsset = false;
 	bool loadedProject = false;
+	bool firstAssetIsTsog = false;
 	for (const auto& path : paths) {
 		try {
 			importSceneAsset(*editor, path);
+			if (!loadedAsset) firstAssetIsTsog = iEndsWith(path.extension().string(), ".tsog");
 			loadedAsset = true;
 			loadedProject |= fs::is_directory(path) || iEndsWith(path.extension().string(), ".json");
 		} catch (const std::exception& error) {
@@ -57,7 +59,14 @@ void importAssets(const vector<fs::path>& paths) {
 		}
 	}
 	if (loadedProject) frameImportedLayers = false; // Project files include a saved camera.
-	else if (loadedAsset && firstImport) frameImportedLayers = true;
+	else if (loadedAsset && firstImport) {
+		frameImportedLayers = true;
+		if (firstAssetIsTsog) {
+			// The TSOG profile's conventional front view has +Y up and looks down -Z.
+			Runtime::controls->yaw = 0;
+			Runtime::controls->pitch = -glm::half_pi<double>();
+		}
+	}
 }
 
 void finishImport() {

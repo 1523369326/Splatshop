@@ -20,7 +20,7 @@ string formatShortMemMsg(uint64_t memory){
 	return msg;
 }
 
-void make_layeritem_geometry(shared_ptr<SceneNode> node, int i, uint32_t count, const char* unit){
+void make_layeritem_geometry(shared_ptr<SceneNode> node, int i, uint32_t count, const char* unit, bool editable = true){
 
 	auto editor = SplatEditor::instance;
 	auto& settings = editor->settings;
@@ -120,6 +120,7 @@ void make_layeritem_geometry(shared_ptr<SceneNode> node, int i, uint32_t count, 
 		}
 
 		// LOCK / UNLOCK
+		if (!editable) return;
 		ImGui::SameLine();
 		if(ImGui::ImageButton(label_lock.c_str(), my_tex_id, size, uv_lock_0, uv_lock_1, bg_col, tint_col)){
 			node->locked = !node->locked;
@@ -383,6 +384,9 @@ void makeTable(){
 			onTypeMatch<SNPoints>(node, [&](shared_ptr<SNPoints> node) {
 				make_layeritem_geometry(node, i++, node->manager.data.count, "points");
 			});
+			onTypeMatch<TsogSceneNode>(node, [&](shared_ptr<TsogSceneNode> clip) {
+				make_layeritem_geometry(clip, i++, clip->renderView().dmng.data.count, "TSOG Gaussians", false);
+			});
 		}
 
 		ImGui::EndTable();
@@ -392,6 +396,28 @@ void makeTable(){
 
 	if (auto points = dynamic_pointer_cast<SNPoints>(editor->getSelectedNode())) {
 		ImGui::SliderInt("Point diameter", &points->manager.data.pixelSize, 1, 16, "%d px", ImGuiSliderFlags_AlwaysClamp);
+	}
+	if (auto clip = dynamic_pointer_cast<TsogSceneNode>(editor->getSelectedNode())) {
+		auto& player = clip->playback;
+		const char* mode = clip->timeline == tsog::Timeline::Static ? "Static" :
+			clip->timeline == tsog::Timeline::Discrete ? "Discrete" : "Continuous";
+		ImGui::Text("TSOG  %s", mode);
+		if (!clip->audioMime.empty()) ImGui::TextWrapped("Embedded audio (%s) is muted in this viewer.", clip->audioMime.c_str());
+		if (player.duration() > 0.0) {
+			if (ImGui::Button(player.playing() ? "Pause##tsog" : "Play##tsog")) player.setPlaying(!player.playing());
+			ImGui::SameLine();
+			bool loop = player.loop();
+			if (ImGui::Checkbox("Loop##tsog", &loop)) player.setLoop(loop);
+			double seconds = player.seconds(), begin = 0.0, end = player.duration();
+			if (ImGui::SliderScalar("Time##tsog", ImGuiDataType_Double, &seconds, &begin, &end, "%.3f s", ImGuiSliderFlags_AlwaysClamp)) {
+				player.setPlaying(false);
+				player.seek(seconds);
+			}
+			float rate = static_cast<float>(player.rate());
+			if (ImGui::SliderFloat("Speed##tsog", &rate, 0.25f, 4.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp)) player.setRate(rate);
+			auto frame = format("Frame {} / {}   {:.2f} fps", player.frame() + 1, player.frames(), clip->fps);
+			ImGui::TextUnformatted(frame.c_str());
+		}
 	}
 
 	if(ImGui::Button("Add Splat Layer")){

@@ -1534,6 +1534,14 @@ CommonLaunchArgs SplatEditor::getCommonLaunchArgs(){
 	return launchArgs;
 };
 
+static CudaModularProgram* compileEditorCudaProgram(const string& path) {
+	CudaModularProgram::CudaModularProgramArgs args{.modules = {path}};
+#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
+	args.compileOptions.emplace_back("-DSPLATSHOP_ENABLE_GAUSSIAN_SELECTOR=1");
+#endif
+	return new CudaModularProgram(args);
+}
+
 void SplatEditor::initCudaProgram(){
 
 	cuStreamCreate(&stream_upload, CU_STREAM_NON_BLOCKING);
@@ -1597,6 +1605,8 @@ void SplatEditor::initCudaProgram(){
 		// Mixed-scene kernels use a new launch signature and point layout.
 		if (program.ptr == &prog_points || program.ptr == &prog_triangles)
 			cubinPath = format("./cubins/{}.hybrid-v1.cubin", filename);
+		if (program.ptr == &prog_gaussians_rendering || program.ptr == &prog_gaussians_editing)
+			cubinPath = format("./cubins/{}.tsog-v1.cubin", filename);
 		bool usePrecompiledCubin = fs::exists(cubinPath);
 		#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
 		// HostDeviceInterface structs gain selector fields in an ON build.  Every
@@ -1609,14 +1619,7 @@ void SplatEditor::initCudaProgram(){
 			auto buffer = readBinaryFile(cubinPath);
 			*program.ptr = CudaModularProgram::fromCubin(buffer->data, buffer->size);
 		}else{
-			#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
-			*program.ptr = new CudaModularProgram({
-				.modules = {program.path},
-				.compileOptions = {"-DSPLATSHOP_ENABLE_GAUSSIAN_SELECTOR=1"},
-			});
-			#else
-				*program.ptr = new CudaModularProgram({program.path});
-			#endif
+			*program.ptr = compileEditorCudaProgram(program.path);
 		}
 	}
 

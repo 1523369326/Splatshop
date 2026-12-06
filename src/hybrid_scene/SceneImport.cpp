@@ -2,6 +2,7 @@
 
 #include "SplatEditor.h"
 #include "hybrid_scene/GeometryIO.h"
+#include "tsog/TsogSceneNode.h"
 
 #include <cstring>
 #include <limits>
@@ -48,7 +49,13 @@ void importSceneAsset(SplatEditor& editor, const std::filesystem::path& path) {
 	}
 
 	std::vector<std::shared_ptr<SceneNode>> nodes;
-	if (iEndsWith(extension, ".ply")) {
+	if (iEndsWith(extension, ".tsog")) {
+		auto source = tsog::decode(path);
+		auto layer = std::make_shared<TsogSceneNode>(name, source);
+		println("Loaded TSOG {} ({} Gaussians, {} display frames, {:.3f}s)", name, source.positions.size(), source.frames, source.duration);
+		if (!source.audioMime.empty()) println("TSOG audio is present; playing visuals without sound ({})", source.audioMime);
+		nodes.push_back(std::move(layer));
+	} else if (iEndsWith(extension, ".ply")) {
 		if (hybrid_scene::classifyPly(path) == hybrid_scene::PlyKind::Gaussian) {
 			auto splats = GSPlyLoader::load(path);
 			nodes.push_back(std::make_shared<SNSplats>(name, splats));

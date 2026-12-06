@@ -312,6 +312,12 @@ void SplatEditor::update(){
 
 	scene.updateTransformations();
 
+	// The context barrier at update entry retires all readers of the previous
+	// frame. Apply playback and GUI seeks here, before draw waits for the new
+	// sample and fans out to the independent per-view CUDA streams.
+	scene.forEach<TsogSceneNode>([](TsogSceneNode* node) {
+		node->update(GLRenderer::timeSinceLastFrame);
+	});
 	cameraStudio->update(float(GLRenderer::timeSinceLastFrame));
 	inputHandling();
 

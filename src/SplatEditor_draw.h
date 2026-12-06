@@ -1,3 +1,4 @@
+#include "tsog/TsogSceneNode.h"
 #include "gui/ImguiPage.h"
 #include "gui/guivr.h"
 
@@ -179,7 +180,7 @@ void drawsplats_perspectiveCorrect_concurrent(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -188,7 +189,7 @@ void drawsplats_perspectiveCorrect_concurrent(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -372,7 +373,7 @@ void drawsplats_3dgs_concurrent(
 	// The Gaussian input is already SoA. Build the camera-independent Cov3D
 	// once, then let the four projection stages reuse it.
 	if(sharedMultiView){
-		scene->process<SNSplats>([&](SNSplats* node){
+		forEachRenderableSplat(*scene, [&](SNSplats* node){
 			if(!node->visible || node->dmng.data.count == 0) return;
 			node->dmng.vm_cov3d->commit(
 				sizeof(Cov3DElements) * uint64_t(node->dmng.data.count), true);
@@ -399,7 +400,7 @@ void drawsplats_3dgs_concurrent(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -415,7 +416,7 @@ void drawsplats_3dgs_concurrent(
 		}
 		#endif
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -664,7 +665,7 @@ void drawsplats_3dgs_concurrent_sortfree(
 		cuMemsetD32Async(target.cptr_numFragments, 0, 1, target.mainstream);
 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node){
+		forEachRenderableSplat(*scene, [&](SNSplats* node){
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -674,7 +675,7 @@ void drawsplats_3dgs_concurrent_sortfree(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node){
+		forEachRenderableSplat(*scene, [&](SNSplats* node){
 			if(!node->visible || node->dmng.data.count == 0) return;
 
 			node->dmng.data.transform = node->transform_global;
@@ -819,7 +820,7 @@ void drawsplats_3dgs_concurrent_bandwidth(
 	if(!initialized){
 		cuEventCreate(&event_start, CU_EVENT_DEFAULT);
 		cuEventCreate(&event_end, CU_EVENT_DEFAULT);
-		prog_render_bandwidth = new CudaModularProgram({"./src/gaussians_rendering_bandwidth.cu"});
+		prog_render_bandwidth = compileEditorCudaProgram("./src/gaussians_rendering_bandwidth.cu");
 		
 		// up to 50 floats for 30M splats
 		virt_fluff_in->commit(30'000'000ll * 50ll * 4ll);
@@ -844,7 +845,7 @@ void drawsplats_3dgs_concurrent_bandwidth(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -853,7 +854,7 @@ void drawsplats_3dgs_concurrent_bandwidth(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -1070,7 +1071,7 @@ void drawsplats_3dgs_concurrent_fragintersections(
 	if(!initialized){
 		cuEventCreate(&event_start, CU_EVENT_DEFAULT);
 		cuEventCreate(&event_end, CU_EVENT_DEFAULT);
-		prog_render_fragintersections = new CudaModularProgram({"./src/gaussians_rendering_fragintersection_3dgs.cu"});
+		prog_render_fragintersections = compileEditorCudaProgram("./src/gaussians_rendering_fragintersection_3dgs.cu");
 
 		initialized = true;
 	}
@@ -1090,7 +1091,7 @@ void drawsplats_3dgs_concurrent_fragintersections(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -1099,7 +1100,7 @@ void drawsplats_3dgs_concurrent_fragintersections(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 
@@ -1326,7 +1327,7 @@ void drawsplats_3dgs_concurrent_soa(
 		cuEventCreate(&event_start, CU_EVENT_DEFAULT);
 		cuEventCreate(&event_end, CU_EVENT_DEFAULT);
 
-		prog_render_soa = new CudaModularProgram({"./src/gaussians_rendering_soa.cu"});
+		prog_render_soa = compileEditorCudaProgram("./src/gaussians_rendering_soa.cu");
 		initialized = true;
 	}
 
@@ -1345,7 +1346,7 @@ void drawsplats_3dgs_concurrent_soa(
 
 		// hm, can we know how much we need before we need it? 
 		uint32_t numPotentiallyVisibleSplats = 0;
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			numPotentiallyVisibleSplats += node->dmng.data.count;
 		});
@@ -1362,7 +1363,7 @@ void drawsplats_3dgs_concurrent_soa(
 		target.virt_ordering_splatdepth->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 		target.virt_numTilefragments_splatwise->commit(sizeof(uint32_t) * numPotentiallyVisibleSplats);
 
-		scene->process<SNSplats>([&](SNSplats* node) {
+		forEachRenderableSplat(*scene, [&](SNSplats* node) {
 			if(!node->visible) return;
 			if(node->dmng.data.count == 0) return;
 

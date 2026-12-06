@@ -4,6 +4,7 @@
 
 #include "SceneSnapshotAdapter.h"
 #include "SplatEditor.h"
+#include "tsog/TsogSceneNode.h"
 #include "actions/InputAction.h"
 #include "gaussian_selector/CanonicalAxisColor.h"
 #include "gaussian_selector/LeidenAdapter.h"
@@ -141,6 +142,9 @@ uint64_t GaussianSelectorRuntime::visibilityRevision() const {
 			h = hashBytes(h, &splats->contentRevision, sizeof(splats->contentRevision));
 			h = hashBytes(h, &splats->dmng.data.count, sizeof(splats->dmng.data.count));
 			h = hashBytes(h, &splats->dmng.data.writeDepth, sizeof(splats->dmng.data.writeDepth));
+		} else if(auto* clip = dynamic_cast<TsogSceneNode*>(node)) {
+			const auto revision = clip->renderView().contentRevision;
+			h = hashBytes(h, &revision, sizeof(revision));
 		} else if(auto* triangles = dynamic_cast<SNTriangles*>(node)) {
 			h = hashBytes(h, &triangles->data.count, sizeof(triangles->data.count));
 			h = hashBytes(h, &triangles->data.position, sizeof(triangles->data.position));

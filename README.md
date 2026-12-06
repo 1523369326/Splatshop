@@ -16,6 +16,7 @@ A precompiled windows binary is available [here](http://users.cg.tuwien.ac.at/ms
 
 <ul>
 	<li> Undo and Redo
+	<li> Mix Gaussian PLY, point cloud PLY, OBJ/glTF meshes and animated TSOG 4D Gaussian clips in one viewport. Select a TSOG layer to seek or adjust playback speed. See the <a href="doc/运行.md">build and playback guide</a>.
 	<li> Virtual Reality viewing and editing
 	<li> Select via brush, sphere, rectangle; Delete with brush or del button
 	<li> Translate, scale, rotate of selected nodes or splats.
@@ -56,7 +57,6 @@ For CDF/PDF picking, click a ray and wait for its GPU samples. The selector show
 <ul>
 	<li> Academic Prototype - expect a fair amount of bugs and crashes -> Consider it an "alpha" version.
 	<li> VR only on windows - No idea how to include OpenVR on linux. 
-	<li> No Spherical Harmonics due to large mem req. with modest gains - we will check out more frugal SH options in the future. 
 	<li> CUDA Driver API - Long startup because CUDA compiles at runtime. 
 	<li> No precompiled binaries yet. 
 	<li> Undo and redo may not cover all functionality yet. 
@@ -73,6 +73,7 @@ Dependencies:
 * CUDA 12.4
 * Visual Studio 2022 (version 17.10.3)
 * CMake 3.27
+* zlib and libwebp development libraries discoverable by CMake
 * RTX 4070 or better recommended. 
 
 Create Visual Studio solution files in a build folder via cmake:
@@ -101,6 +102,7 @@ Running from project directory is semi-important because the editor will look fo
 
 Dependencies:
 * gcc 14, g++14
+* zlib and libwebp development packages
 * CUDA 12.4 or higher
 * NVIDIA driver version 550 or higher. (Lower may cause issues when compiling GPUSorting)
 

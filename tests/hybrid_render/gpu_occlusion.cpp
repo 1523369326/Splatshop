@@ -211,9 +211,10 @@ void run(CUmodule meshKernel, CUmodule pointKernel, CUmodule gaussianKernel, boo
     check(cuMemcpyDtoH(&clippedPixel, CUdeviceptr(target.framebuffer + center + side * center), 8));
     if (uint32_t(clippedPixel) != green) throw std::runtime_error("near-plane crossing triangle disappeared");
 }
+#include "../tsog/gpu_temporal.h"
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     CUresult initialized = cuInit(0);
     if (initialized == CUDA_ERROR_NO_DEVICE) return 77;
     check(initialized);
@@ -225,11 +226,16 @@ int main() try {
     check(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, gpu));
     check(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, gpu));
     std::string arch = "--gpu-architecture=sm_" + std::to_string(major) + std::to_string(minor);
-    auto triangles = compile("src/render/triangles.cu", arch);
-    auto points = compile("src/render/points.cu", arch);
     auto gaussians = compile("src/gaussians_rendering.cu", arch);
-    run(triangles, points, gaussians, false);
-    run(triangles, points, gaussians, true);
+    if (argc == 2 && std::string_view(argv[1]) == "--tsog") {
+        auto evaluate = compile("src/tsog/evaluate.cu", arch);
+        testTemporalGpu(evaluate, gaussians);
+    } else {
+        auto triangles = compile("src/render/triangles.cu", arch);
+        auto points = compile("src/render/points.cu", arch);
+        run(triangles, points, gaussians, false);
+        run(triangles, points, gaussians, true);
+    }
     check(cuCtxDestroy(context));
     return 0;
 } catch (const std::exception& error) {

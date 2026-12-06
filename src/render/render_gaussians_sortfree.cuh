@@ -152,12 +152,7 @@ void kernel_render_gaussians_sortfree(
 				data.imgpos = vec2(stageData.imgPos_encoded) / 10.0f;
 				data.depth = depth;
 				data.flags = stageData.flags;
-				data.colors = vec4{
-					float((C >>  0) & 0xff) / 255.0f,
-					float((C >>  8) & 0xff) / 255.0f,
-					float((C >> 16) & 0xff) / 255.0f,
-					float((C >> 24) & 0xff) / 255.0f,
-				};
+				data.colors = unpackStagedColor(C, stageData.flags, 1.0f / 255.0f);
 				if(!(depth > 0.0f) || basis1Length2 <= 0.0f || basis2Length2 <= 0.0f){
 					data.colors.a = 0.0f;
 				}

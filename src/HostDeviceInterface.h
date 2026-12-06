@@ -400,6 +400,12 @@ struct GaussianData{
 	Color* color               = nullptr;
 	uint32_t* color_resolved   = nullptr;
 	float* sphericalHarmonics  = nullptr;
+	// TSOG stores signed DC and a shared higher-order SH palette. Opacity is
+	// evaluated at the current playback time before staging any camera.
+	const vec3* tsogDC = nullptr;
+	const vec3* tsogShPalette = nullptr;
+	const uint16_t* tsogShLabels = nullptr;
+	const float* tsogOpacity = nullptr;
 	#ifdef SPLATSHOP_ENABLE_GAUSSIAN_SELECTOR
 	// GaussianSelector writes a compact-stage identity sidecar only while an
 	// evidence request is active.  Non-target nodes keep selectorTarget=false

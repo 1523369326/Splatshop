@@ -161,12 +161,7 @@ void kernel_render_gaussians(
 			data.flags = stageData.flags;
 			data.rayPlane = stageData.rayPlane;
 			data.normal = stageData.normal;
-			data.colors = vec4{
-				(C >>  0) & 0xff,
-				(C >>  8) & 0xff,
-				(C >> 16) & 0xff,
-				((C >> 24) & 0xff) / 255.0f,
-			};
+			data.colors = unpackStagedColor(C, stageData.flags, 1.0f);
 
 			sh_rasterdata[threadIdx.x] = data;
 		}
