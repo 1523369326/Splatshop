@@ -1,32 +1,25 @@
-# Splatshop 
+# Splatshop
+
+English · [中文](README.zh-CN.md)
 
 Paper: [Splatshop: Efficiently Editing Large Gaussian Splat Models](https://diglib.eg.org/bitstream/handle/10.1111/cgf70214/cgf70214.pdf), Markus Schütz, Christoph Peters, Florian Hahlbohm, Elmar Eisemann, Marcus Magnor, Michael Wimmer, Computer Graphics Forum 2025
 
-This editor aims to enable editing of [gaussian splat models](https://github.com/graphdeco-inria/gaussian-splatting), e.g., cleaning up reconstructed models, assembling cleaned-up assets into a library, composing scenes, and painting. It currently supports up to a hundred million splats on desktop and up to around ten million in VR on an RTX 4090. 
-
-There is still a lot of work to do - we are releasing it now in order to gather feedback and figure out which features and fixes to prioritize. 
+Splatshop is a CUDA-based editor for [Gaussian splat models](https://github.com/graphdeco-inria/gaussian-splatting). Use it to clean up reconstructions, assemble assets, paint splats, and compose scenes. This fork renders static 3D Gaussians, point clouds, triangle meshes and TSOG 4D Gaussian clips in one viewport. It also includes Camera Studio, GaussianSelector, and tools for measurement and experimental rendering.
 
 An example data set is available [here](http://users.cg.tuwien.ac.at/mschuetz/permanent/splatmodels.zip). Unpack it, then drag&drop it into the editor. The garden splat model is from [Inria 3DGS](https://github.com/graphdeco-inria/gaussian-splatting), and originates from [Mip-NeRF 360: Unbounded Anti-Aliased Neural Radiance Fields](https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=9878829). 
 
-A precompiled windows binary is available [here](http://users.cg.tuwien.ac.at/mschuetz/permanent/Splatshop_2025.03.21_v0.01f.zip). However, it may still be necessary to install CUDA 12.4 or later since CUDA kernels are compiled at startup. 
+The March 2025 Windows binary is an upstream release. Build this fork from source for the features described below. [Upstream Windows binary](http://users.cg.tuwien.ac.at/mschuetz/permanent/Splatshop_2025.03.21_v0.01f.zip)
 
 <img src="docs/paint_vr.gif" width="45%"/> <img src="docs/transform_vr.gif" width="45%"/>
 
 ### Features
 
-<ul>
-	<li> Undo and Redo
-	<li> Mix Gaussian PLY, point cloud PLY, OBJ/glTF meshes and animated TSOG 4D Gaussian clips in one viewport. Select a TSOG layer to seek or adjust playback speed. See the <a href="doc/运行.md">build and playback guide</a>.
-	<li> Virtual Reality viewing and editing
-	<li> Select via brush, sphere, rectangle; Delete with brush or del button
-	<li> Translate, scale, rotate of selected nodes or splats.
-	<li> Painting
-	<li> No pip or conda issues! (no Python)
-	<li> CUDA Driver API - Can edit and hot-reload CUDA code like shaders.
-	<li> Includes support for <a href="https://github.com/nerficg-project/HTGS">perspective-correct gaussians</a>. (Splat models need to be trained with respective method)
-	<li> Viewer-side reproductions of Sort-Free weighted-sum rendering, Core-Tail hybrid transparency, and RaDe-GS geometry rendering.
-	<li> Two-point measurement with four configurable depth-picking methods, including multi-surface CDF/PDF peak selection.
-</ul>
+- **Mixed scenes** combine static 3DGS, point clouds, meshes and TSOG 4DGS with a shared camera and depth-aware compositing. [Import and playback](#mixed-scene-rendering)
+- **Gaussian editing** includes brush, sphere and rectangle selection, painting, transforms, layer management, undo and redo, and Windows VR editing.
+- **GaussianSelector** uses foreground and background strokes within a screen-space ROI. [Usage guide](docs/gaussian_selector/usage.md)
+- **Camera Studio** edits, previews and records camera paths. [Camera Studio](#camera-studio)
+- **Measurement and rendering** include four depth-picking methods, four-view rendering, Sort-Free weighted sums, Core-Tail transparency and RaDe-GS geometry visualization.
+- **CUDA development** supports runtime kernel compilation and reload. The optional perspective-correct renderer uses models trained with the corresponding method. [HTGS reference](https://github.com/nerficg-project/HTGS)
 
 ### Research Reproductions and Experimental Rendering
 
@@ -58,7 +51,6 @@ For CDF/PDF picking, click a ray and wait for its GPU samples. The selector show
 	<li> Academic Prototype - expect a fair amount of bugs and crashes -> Consider it an "alpha" version.
 	<li> VR only on windows - No idea how to include OpenVR on linux. 
 	<li> CUDA Driver API - Long startup because CUDA compiles at runtime. 
-	<li> No precompiled binaries yet. 
 	<li> Undo and redo may not cover all functionality yet. 
 	<li> Undo of translate/scale/rotate is currently lossy. Especially scale is prone to loss of precision when scaling too far down. 
 	<li> App freezing: Line rendering caused freezes on RTX 20xx series cards. That was fixed, but there is a chance that triangle models in VR mode may also freeze RTX 20xx series cards. 
@@ -69,70 +61,79 @@ For CDF/PDF picking, click a ray and wait for its GPU samples. The selector show
 <details>
 <summary>Windows</summary>
 
-Dependencies: 
-* CUDA 12.4
-* Visual Studio 2022 (version 17.10.3)
-* CMake 3.27
-* zlib and libwebp development libraries discoverable by CMake
-* RTX 4070 or better recommended. 
+Use Visual Studio 2022 with the C++ desktop workload and Windows SDK, CMake 3.22 or later, the CUDA Toolkit 12.4 or later, a compatible NVIDIA GPU and driver, and the zlib and libwebp development libraries.
 
-Create Visual Studio solution files in a build folder via cmake:
+Run from the repository root in PowerShell.
 
-```
-mkdir build
-cd build
-cmake ../
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --parallel
+.\build\Release\SplatEditor.exe
 ```
 
-Open build/SplatEditor.sln and compile in Release mode.<br>
-Then run from project directory. 
-
-```
-./build/Release/SplatEditor.exe
-```
-
-Running from project directory is semi-important because the editor will look for resources such as ```./src/gaussians_rendering.cu``` and ```./resources/images/symbols_32_32.png``` relative to the project directory. Alternatively, you can copy the resources and src folders into the binary directory.
-
-
+If zlib or libwebp are installed outside CMake's default search paths, pass `-DZLIB_ROOT` and `-DWebP_DIR` when configuring. `WebP_DIR` should point to the directory containing the WebP CMake package. Launch from the repository root so the editor can find its CUDA sources and resources. [Windows dependency configuration](doc/运行.md)
 
 </details>
 
 <details>
 <summary>Linux</summary>
 
-Dependencies:
-* gcc 14, g++14
-* zlib and libwebp development packages
-* CUDA 12.4 or higher
-* NVIDIA driver version 550 or higher. (Lower may cause issues when compiling GPUSorting)
+Use GCC and G++ 14, CMake 3.22 or later, CUDA Toolkit 12.4 or later with a compatible NVIDIA driver, and development packages for OpenGL, TBB, zlib and libwebp. Set `CUDA_PATH` to your toolkit installation and run from the repository root.
 
-```
-mkdir build
-cd build
-export CUDA_PATH=/usr/local/cuda-12.4/
-cmake -DCUDA_CUDART_LIBRARY=/usr/local/cuda/lib64/libcudart.so ..
-make
-```
-
-Potential Issues:
-- May or may not require TBB. Uncomment the TBB part in CMakeLists, if it does.
-
-```
-// set CUDA_PATH variable to wherever your CUDA Toolkit is installed
-export CUDA_PATH=/usr/local/cuda-12.4/
-
-// May or may not require setting LD_LIBRARY_PATH to gcc 14, similar to this, or whereever gcc14 is installed
-export LD_LIBRARY_PATH=~/gcc-14.1.0/x86_64-linux-gnu/libstdc++-v3/src/.libs:$LD_LIBRARY_PATH
-
-// run from workspace root
+```bash
+export CUDA_PATH=/usr/local/cuda-12.4
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT="$CUDA_PATH"
+cmake --build build --parallel
 ./build/SplatEditor
 ```
 
 </details>
 
-### Mixed Gaussian, mesh and point cloud rendering
+### Mixed scene rendering
 
-Drop 3DGS PLY, point cloud PLY and mesh files (OBJ, glTF or GLB) into the same window, or pass their paths as arguments to `SplatEditor`. Layers share world coordinates and camera depth. The runnable example combines a Gaussian sphere, a triangle mesh and a colored point cloud. [Windows build and mixed-scene example](doc/运行.md)
+Drop several files into the editor together or pass their paths to `SplatEditor`. Layers use the coordinates from their source files, so align the axes, origin and units before combining assets from different sources. Double-click a layer in **Layers** to frame it. Select a point cloud to adjust point diameter.
+
+| Layer | Supported input |
+| --- | --- |
+| Static 3D Gaussians | Binary little-endian 3DGS PLY with spherical harmonics up to degree 3 |
+| Point cloud | ASCII or binary little-endian PLY with XYZ and optional RGB |
+| Mesh | OBJ polygons with optional vertex colors, or static glTF/GLB triangles with node transforms, vertex colors and base-color textures |
+| 4D Gaussians | TSOG v1 and compatible legacy v4 packages in static, discrete-frame or continuous-time mode |
+
+Meshes and point clouds render as opaque geometry. A nearer opaque surface occludes Gaussians behind it. The glTF path renders static geometry with base color. **Save** exports editable static Gaussian layers. Reopen a mixed scene by loading its source assets again.
+
+To generate and open the three static sample layers on Windows, run these commands from the repository root. Python is used here to generate the samples.
+
+```powershell
+python examples/hybrid_scene/generate.py build/hybrid-demo
+.\build\Release\SplatEditor.exe build/hybrid-demo/amber-gaussians.ply build/hybrid-demo/blue-mesh.obj build/hybrid-demo/mint-points.ply
+```
+
+### TSOG playback
+
+Open a `.tsog` file and select its layer in **Layers**. Use **Pause / Play** to control playback, **Time** to pause and seek, **Loop** to repeat, and **Speed** to choose 0.25× to 4×. Each clip has its own timeline. TSOG clips play visually with embedded audio muted. The decoder supports up to 10 million Gaussians per file and 64 million pixels per attribute image.
+
+Download the upstream two-million-Gaussian, five-second sample to try continuous playback. The source provides separate terms for the example media. [Sample provenance and rights](https://github.com/OpsiClear-4DGS/tsog/blob/main/examples/README.md)
+
+```powershell
+New-Item -ItemType Directory -Force build/tsog-demo | Out-Null
+curl.exe -fL https://raw.githubusercontent.com/OpsiClear-4DGS/tsog/1813a0a1882208ea6600b8fea2d4e8ad827fde81/examples/slop-example.tsog -o build/tsog-demo/slop-example.tsog
+.\build\Release\SplatEditor.exe build/tsog-demo/slop-example.tsog
+```
+
+Add other asset paths to the same launch command or drop them into the window to mix them with the clip. The Chinese run guide includes the sample checksum and a smaller legacy v4 fixture. [Build and sample guide](doc/运行.md)
+
+### Regression tests
+
+On Windows, reconfigure the build with the test options enabled, then build and run CTest. Keep any dependency paths used in your initial configuration.
+
+```powershell
+cmake -S . -B build -DSPLATSHOP_BUILD_HYBRID_SCENE_TESTS=ON -DSPLATSHOP_BUILD_CAMERA_STUDIO_TESTS=ON -DSPLATSHOP_BUILD_GAUSSIAN_SELECTOR_TESTS=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
+
+The suite covers PLY, OBJ and glTF import, GPU compositing in perspective and orthographic views, TSOG decoding and playback, Camera Studio, and GaussianSelector.
 
 ### GaussianSelector (Windows)
 
@@ -162,7 +163,6 @@ Open **Dev -> Camera Studio -> Open Camera Studio**. Two in-app panels appear: *
 
 Camera Studio uses the single desktop viewport. Opening it switches off Four Views and Stereo Framebuffer Test. Preview/video reuse the staged renderer (3DGS, Sort-Free, Core-Tail, perspective-correct, and RaDe-GS settings); the optional SoA/Bandwidth/Fragment Intersection layouts remain confined to the main viewport. Preview evaluates camera-dependent SH colors separately from the main camera's cache.
 
-The feature adds no plugin, native window, or encoding program. Reconfigure CMake after adding the source files, then build as usual. New code comments are in concise Chinese.
 
 Camera Studio is organized under `src/camera_studio/`. The `camera_studio_core` library owns path sampling, editing/history, JSON persistence and recording jobs without editor, window or CUDA dependencies. The UI talks to `CameraStudioHost`; `EditorCameraStudioHost` contains the existing editor/rendering integration and releases preview resources before the graphics context shuts down. See [Camera Studio architecture](docs/camera_studio/architecture.md) for the boundaries and remaining renderer constraints.
 
